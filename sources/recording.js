@@ -1,9 +1,9 @@
 import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const RED = '#ff453a';
+import {formatClock} from '../lib/format.js';
 
-const formatDuration = secs => `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+const RED = '#ff453a';
 
 // Shows a red recording indicator with elapsed time; clicking it stops the screencast
 export class RecordingSource {
@@ -38,7 +38,7 @@ export class RecordingSource {
             this._island.setIndicator('recording', {
                 icon: 'media-record-symbolic',
                 color: RED,
-                text: formatDuration(Math.floor((GLib.get_monotonic_time() - start) / 1e6)),
+                text: formatClock(Math.floor((GLib.get_monotonic_time() - start) / 1e6)),
                 onClick: () => Main.screenshotUI.stopScreencast(),
             });
             return GLib.SOURCE_CONTINUE;

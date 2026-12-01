@@ -51,48 +51,9 @@ export default class DynamicIslandPrefs extends ExtensionPreferences {
         const page = new Adw.PreferencesPage();
         const group = new Adw.PreferencesGroup({title: 'Position'});
 
-        const position = new Adw.ComboRow({
-            title: 'Location',
-            model: Gtk.StringList.new(POSITIONS.map(p => p[1])),
-            selected: Math.max(0, POSITIONS.findIndex(p => p[0] === settings.get_string('position'))),
-        });
-        position.connect('notify::selected', () => settings.set_string('position', POSITIONS[position.selected][0]));
-
-        const margin = new Adw.SpinRow({
-            title: 'Distance from edge',
-            subtitle: 'Pixels, distance from screen edge',
-            adjustment: new Gtk.Adjustment({lower: -200, upper: 600, step_increment: 2, page_increment: 10}),
-        });
-        settings.bind('margin', margin, 'value', Gio.SettingsBindFlags.DEFAULT);
-
-        const width = new Adw.SpinRow({
-            title: 'Width',
-            subtitle: 'Minimum width in pixels, 0 fits the content, below 0 makes the resting island tighter',
-            adjustment: new Gtk.Adjustment({lower: -10, upper: 800, step_increment: 1, page_increment: 10}),
-        });
-        settings.bind('width', width, 'value', Gio.SettingsBindFlags.DEFAULT);
-
-        const height = new Adw.SpinRow({
-            title: 'Height',
-            subtitle: 'Minimum height in pixels, 0 fits the content',
-            adjustment: new Gtk.Adjustment({lower: 0, upper: 150, step_increment: 2, page_increment: 10}),
-        });
-        settings.bind('height', height, 'value', Gio.SettingsBindFlags.DEFAULT);
-
-        const textWidth = new Adw.SpinRow({
-            title: 'Max text width',
-            subtitle: 'Longer titles are cut with an ellipsis, lower makes the island narrower',
-            adjustment: new Gtk.Adjustment({lower: 40, upper: 600, step_increment: 10, page_increment: 50}),
-        });
-        settings.bind('text-width', textWidth, 'value', Gio.SettingsBindFlags.DEFAULT);
-
-        group.add(position);
-        group.add(margin);
-        const expandOn = new Adw.ComboRow({
-            title: 'Open details on',
-            model: Gtk.StringList.new(EXPAND_ON.map(p => p[1])),
-            selected: Math.max(0, EXPAND_ON.findIndex(p => p[0] === settings.get_string('expand-on'))),
-        });
+        group.add(this._choiceRow(settings, 'position', 'Location', POSITIONS));
+        group.add(this._spinRow(settings, 'margin', 'Distance from edge', 'Pixels, distance from screen edge', 2, 10));
+        const expandOn = this._choiceRow(settings, 'expand-on', 'Open details on', EXPAND_ON);
         const updateExpandSubtitle = () => {
             const val = EXPAND_ON[expandOn.selected]?.[0];
             if (val === 'click')
@@ -103,33 +64,18 @@ export default class DynamicIslandPrefs extends ExtensionPreferences {
                 expandOn.subtitle = 'Hover or click to open details';
         };
         updateExpandSubtitle();
-        expandOn.connect('notify::selected', () => {
-            settings.set_string('expand-on', EXPAND_ON[expandOn.selected][0]);
-            updateExpandSubtitle();
-        });
+        expandOn.connect('notify::selected', updateExpandSubtitle);
 
-        group.add(width);
-        group.add(height);
-        group.add(textWidth);
+        group.add(this._spinRow(settings, 'width', 'Width', 'Minimum width in pixels, 0 fits the content, below 0 makes the resting island tighter', 1, 10));
+        group.add(this._spinRow(settings, 'height', 'Height', 'Minimum height in pixels, 0 fits the content', 2, 10));
+        group.add(this._spinRow(settings, 'text-width', 'Max text width', 'Longer titles are cut with an ellipsis, lower makes the island narrower', 10, 50));
         group.add(expandOn);
         group.add(this._choiceRow(settings, 'scroll-action', 'Scroll wheel on island', SCROLL_ACTIONS));
         page.add(group);
 
         const cover = new Adw.PreferencesGroup({title: 'Cover art'});
-        const artSize = new Adw.SpinRow({
-            title: 'Size',
-            subtitle: 'Resting island, in pixels. Above 32 the island gets taller than the top bar',
-            adjustment: new Gtk.Adjustment({lower: 16, upper: 120, step_increment: 2, page_increment: 8}),
-        });
-        settings.bind('art-size', artSize, 'value', Gio.SettingsBindFlags.DEFAULT);
-        cover.add(artSize);
-        const artSizeExpanded = new Adw.SpinRow({
-            title: 'Expanded size',
-            subtitle: 'Details view, in pixels',
-            adjustment: new Gtk.Adjustment({lower: 32, upper: 250, step_increment: 4, page_increment: 16}),
-        });
-        settings.bind('art-size-expanded', artSizeExpanded, 'value', Gio.SettingsBindFlags.DEFAULT);
-        cover.add(artSizeExpanded);
+        cover.add(this._spinRow(settings, 'art-size', 'Size', 'Resting island, in pixels. Above 32 the island gets taller than the top bar', 2, 8));
+        cover.add(this._spinRow(settings, 'art-size-expanded', 'Expanded size', 'Details view, in pixels', 4, 16));
         cover.add(this._choiceRow(settings, 'art-shape', 'Shape', ART_SHAPES));
         cover.add(this._choiceRow(settings, 'art-border', 'Frame', ART_BORDERS));
         const artCompact = new Adw.SwitchRow({title: 'Show when resting', subtitle: 'Turn off for a narrower island'});
@@ -141,13 +87,7 @@ export default class DynamicIslandPrefs extends ExtensionPreferences {
         page.add(cover);
 
         const visualizer = new Adw.PreferencesGroup({title: 'Music visualizer'});
-        const shape = new Adw.ComboRow({
-            title: 'Shape',
-            model: Gtk.StringList.new(SHAPES.map(p => p[1])),
-            selected: Math.max(0, SHAPES.findIndex(p => p[0] === settings.get_string('eq-style'))),
-        });
-        shape.connect('notify::selected', () => settings.set_string('eq-style', SHAPES[shape.selected][0]));
-        visualizer.add(shape);
+        visualizer.add(this._choiceRow(settings, 'eq-style', 'Shape', SHAPES));
 
         const rgba = new Gdk.RGBA();
         rgba.parse(settings.get_string('accent-color'));
@@ -212,19 +152,8 @@ export default class DynamicIslandPrefs extends ExtensionPreferences {
         page.add(features);
 
         const extras = new Adw.PreferencesGroup({title: 'Timer, Clipboard and Notification Rules'});
-        const pomodoroMins = new Adw.SpinRow({
-            title: 'Pomodoro duration (minutes)',
-            adjustment: new Gtk.Adjustment({lower: 1, upper: 120, step_increment: 1, page_increment: 5}),
-        });
-        settings.bind('pomodoro-minutes', pomodoroMins, 'value', Gio.SettingsBindFlags.DEFAULT);
-        extras.add(pomodoroMins);
-
-        const clipboardMax = new Adw.SpinRow({
-            title: 'Clipboard history limit',
-            adjustment: new Gtk.Adjustment({lower: 3, upper: 15, step_increment: 1, page_increment: 3}),
-        });
-        settings.bind('clipboard-max-items', clipboardMax, 'value', Gio.SettingsBindFlags.DEFAULT);
-        extras.add(clipboardMax);
+        extras.add(this._spinRow(settings, 'pomodoro-minutes', 'Pomodoro duration (minutes)', null, 1, 5));
+        extras.add(this._spinRow(settings, 'clipboard-max-items', 'Clipboard history limit', null, 1, 3));
 
         const blockedEntry = new Adw.EntryRow({
             title: 'Blocked notification apps (comma-separated)',
@@ -238,6 +167,18 @@ export default class DynamicIslandPrefs extends ExtensionPreferences {
         page.add(extras);
 
         window.add(page);
+    }
+
+    _spinRow(settings, key, title, subtitle, step, page) {
+        const [, rangeVariant] = settings.settings_schema.get_key(key).get_range().deepUnpack();
+        const [lower, upper] = rangeVariant.deepUnpack();
+        const row = new Adw.SpinRow({
+            title,
+            ...(subtitle ? {subtitle} : {}),
+            adjustment: new Gtk.Adjustment({lower, upper, step_increment: step, page_increment: page}),
+        });
+        settings.bind(key, row, 'value', Gio.SettingsBindFlags.DEFAULT);
+        return row;
     }
 
     _choiceRow(settings, key, title, choices) {

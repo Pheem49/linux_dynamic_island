@@ -5,12 +5,52 @@ import {MprisPlayer} from 'resource:///org/gnome/shell/ui/mpris.js';
 
 const MPRIS_PREFIX = 'org.mpris.MediaPlayer2.';
 
-export function getTrackLength(player) {
-    const len = player?._playerProxy?.Metadata?.['mpris:length']?.deepUnpack?.() ?? 0;
+function unpackLengthUs(raw) {
+    const len = typeof raw === 'number' ? raw : (raw?.deepUnpack?.() ?? raw?.unpack?.() ?? 0);
     return typeof len === 'number' && len > 0 ? len : 0;
 }
 
-export function getPlayerPosition(player, callback) {
+function getTrackLength(player) {
+    const raw = player?._playerProxy?.Metadata?.['mpris:length']
+        ?? player?._playerProxy?.get_cached_property?.('Metadata')?.deepUnpack?.()?.['mpris:length'];
+    return unpackLengthUs(raw);
+}
+
+function fetchTrackLength(player, callback) {
+    const cached = getTrackLength(player);
+    if (cached > 0) {
+        callback(cached);
+        return;
+    }
+    const proxy = player?._playerProxy;
+    if (!proxy) {
+        callback(0);
+        return;
+    }
+    Gio.DBus.session.call(
+        proxy.g_name,
+        proxy.g_object_path,
+        'org.freedesktop.DBus.Properties',
+        'Get',
+        new GLib.Variant('(ss)', ['org.mpris.MediaPlayer2.Player', 'Metadata']),
+        null,
+        Gio.DBusCallFlags.NONE,
+        -1,
+        null,
+        (conn, res) => {
+            try {
+                const [val] = conn.call_finish(res).deepUnpack();
+                const meta = val?.deepUnpack?.() ?? {};
+                const raw = meta['mpris:length'];
+                callback(unpackLengthUs(raw));
+            } catch {
+                callback(0);
+            }
+        }
+    );
+}
+
+function getPlayerPosition(player, callback) {
     const proxy = player?._playerProxy;
     if (!proxy) {
         callback(0);
@@ -38,7 +78,7 @@ export function getPlayerPosition(player, callback) {
     );
 }
 
-export function seekPlayer(player, positionUs) {
+function seekPlayer(player, positionUs) {
     const proxy = player?._playerProxy;
     if (!proxy)
         return;
@@ -117,7 +157,29 @@ export class MediaSource {
     }
 
     _update() {
-        this._island.setPlayer(this._current, this._current && sourceOf(this._current));
+        const player = this._current;
+        if (!player) {
+            this._island.setMedia(null, null);
+            return;
+        }
+        const snapshot = {
+            title: player.trackTitle ?? '',
+            artists: player.trackArtists ?? [],
+            coverUrl: player.trackCoverUrl ?? '',
+            status: player.status ?? 'Stopped',
+            lengthUs: getTrackLength(player),
+            source: sourceOf(player),
+        };
+        const controls = {
+            playPause: () => player.playPause(),
+            next: () => player.next(),
+            previous: () => player.previous(),
+            raise: () => player.raise(),
+            seek: posUs => seekPlayer(player, posUs),
+            getPosition: cb => getPlayerPosition(player, cb),
+            refreshLength: cb => fetchTrackLength(player, cb),
+        };
+        this._island.setMedia(snapshot, controls);
     }
 
     _addPlayer(busName) {

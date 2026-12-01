@@ -1,12 +1,14 @@
 import Meta from 'gi://Meta';
 import St from 'gi://St';
 
+import {ClipboardHistory} from '../lib/clipboard_history.js';
+
 // Tracks recent clipboard text entries inside GNOME Shell and opens a quick-copy drawer on click
 export class ClipboardSource {
     constructor(island, settings) {
         this._island = island;
         this._settings = settings;
-        this._history = [];
+        this._history = new ClipboardHistory(settings.get_int('clipboard-max-items'));
         this._ignoreNext = false;
 
         this._selection = global.display.get_selection();
@@ -18,7 +20,7 @@ export class ClipboardSource {
         this._settings.connectObject(
             'changed::show-clipboard', () => this._sync(),
             'changed::clipboard-max-items', () => {
-                this._trim();
+                this._history.setMax(this._settings.get_int('clipboard-max-items'));
                 this._sync();
             },
             this
@@ -30,16 +32,10 @@ export class ClipboardSource {
         this._selection?.disconnectObject(this);
         this._selection = null;
         this._settings?.disconnectObject(this);
-        this._history = [];
+        this._history.clear();
         this._island?.setIndicator('clipboard', null);
         this._island = null;
         this._settings = null;
-    }
-
-    _trim() {
-        const max = Math.max(1, this._settings?.get_int('clipboard-max-items') ?? 6);
-        if (this._history.length > max)
-            this._history.length = max;
     }
 
     _capture() {
@@ -50,16 +46,8 @@ export class ClipboardSource {
             return;
         }
         St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_cb, text) => {
-            if (!this._island || !text)
+            if (!this._island || !this._history.push(text))
                 return;
-            const trimmed = text.trim();
-            if (!trimmed || trimmed.length > 2000)
-                return;
-            const existing = this._history.indexOf(text);
-            if (existing !== -1)
-                this._history.splice(existing, 1);
-            this._history.unshift(text);
-            this._trim();
             this._sync();
         });
     }
@@ -74,6 +62,27 @@ export class ClipboardSource {
         });
     }
 
+    _buildDrawerItems() {
+        return this._history.items().map(entry => ({
+            label: entry.label,
+            onClick: () => this._copyBack(entry.text),
+            onRemove: () => {
+                this._history.remove(entry.text);
+                this._sync();
+                if (this._history.length === 0)
+                    this._island?.hideDrawer?.();
+                else
+                    this._island?.refreshDrawer?.('Clipboard', this._buildDrawerItems(), {onClear: () => this._clearAll()});
+            },
+        }));
+    }
+
+    _clearAll() {
+        this._history.clear();
+        this._island?.hideDrawer?.();
+        this._sync();
+    }
+
     _sync() {
         if (!this._settings?.get_boolean('show-clipboard') || this._history.length === 0) {
             this._island?.setIndicator('clipboard', null);
@@ -83,11 +92,7 @@ export class ClipboardSource {
             icon: 'edit-paste-symbolic',
             text: `${this._history.length}`,
             onClick: () => {
-                const items = this._history.map(entry => ({
-                    label: entry.trim().replace(/\s+/g, ' ').slice(0, 48),
-                    onClick: () => this._copyBack(entry),
-                }));
-                this._island?.toggleDrawer?.('Clipboard', items);
+                this._island?.toggleDrawer?.('Clipboard', this._buildDrawerItems(), {onClear: () => this._clearAll()});
             },
         });
     }

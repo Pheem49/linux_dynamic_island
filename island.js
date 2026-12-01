@@ -7,47 +7,22 @@ import Graphene from 'gi://Graphene';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import * as Volume from 'resource:///org/gnome/shell/ui/status/volume.js';
 
-import {getTrackLength, getPlayerPosition, seekPlayer} from './sources/media.js';
-
-const formatTime = us => {
-    const secs = Math.max(0, Math.floor((us || 0) / 1e6));
-    const mins = Math.floor(secs / 60);
-    const rem = secs % 60;
-    return `${mins}:${rem.toString().padStart(2, '0')}`;
-};
+import {formatMicroseconds} from './lib/format.js';
+import {
+    PANEL_SLOTS, SPRING_DURATION, spring, lerp, buildLayouts, interpolateGeometry,
+    computeIslandVisibility, computeIslandPosition, computeSecondaryPillPosition,
+} from './lib/layout.js';
+import {EQ_WIDTH, EQ_HEIGHT, EQ_LEVELS, accentGradient, VisualizerModel} from './lib/visualizer.js';
 
 const BAR_W = 170;
-const SPACING = 12;
 
-const ART_RADIUS = {
-    circle: size => size / 2,
-    rounded: size => size / 4,
-    square: () => 0,
-};
-
-// Resting and expanded layouts from the settings. padding is [top, right, bottom, left].
-// A negative width tightens the resting island (less padding and spacing), handy around the clock.
-function buildLayouts(settings) {
-    const tighten = Math.max(0, -settings.get_int('width'));
-    const shape = settings.get_string('art-shape');
-    const radius = (size, auto) => (ART_RADIUS[shape] ?? auto)(size);
-    const small = settings.get_int('art-size');
-    const big = settings.get_int('art-size-expanded');
-    const panelPad = Math.max(0, 3 - (small - 26) / 2);
-    const compact = {
-        radius: small / 2 + 5,
-        padding: [5, Math.max(0, 14 - tighten), 5, 5],
-        spacing: Math.max(0, SPACING - tighten),
-        artSize: small,
-        artRadius: radius(small, ART_RADIUS.circle),
-    };
+function layoutConfig(settings) {
     return {
-        compact,
-        // Slimmer resting island so it fits inside the top bar, a bigger cover eats into the padding first
-        panelCompact: {...compact, padding: [panelPad, Math.max(0, 12 - tighten), panelPad, 3]},
-        expanded: {radius: 30, padding: [10, 16, 6, 12], spacing: SPACING, artSize: big, artRadius: radius(big, ART_RADIUS.rounded), expanded: true},
+        width: settings.get_int('width'),
+        artShape: settings.get_string('art-shape'),
+        artSize: settings.get_int('art-size'),
+        artSizeExpanded: settings.get_int('art-size-expanded'),
     };
 }
 
@@ -58,48 +33,8 @@ const ART_BORDER = {
     accent: settings => `border: 2px solid ${settings.get_string('accent-color')};`,
 };
 
-// Top bar positions: [panel box, index in box, which way the expanded island grows (0 right, 1 left)].
-// 'panel-notch' wraps around the clock like the iPhone island around the camera.
-const PANEL_SLOTS = {
-    'panel-notch': ['_centerBox', 0, null],
-    'panel-left': ['_leftBox', -1, 0],
-    'panel-center-left': ['_centerBox', 0, 1],
-    'panel-center-right': ['_centerBox', -1, 0],
-    'panel-right': ['_rightBox', 0, 1],
-};
-
-// Damped spring (Apple Dynamic Island timing: response 0.34s, damping 0.88), t in seconds → progress
-const SPRING_DURATION = 340;
-const OMEGA = 2 * Math.PI / 0.34;
-const ZETA = 0.88;
-const OMEGA_D = OMEGA * Math.sqrt(1 - ZETA * ZETA);
-const spring = t => {
-    if (t >= SPRING_DURATION / 1000)
-        return 1.0;
-    return 1 - Math.exp(-ZETA * OMEGA * t) * (Math.cos(OMEGA_D * t) + ZETA * OMEGA / OMEGA_D * Math.sin(OMEGA_D * t));
-};
-const lerp = (a, b, p) => a + (b - a) * p;
-
-// Visualizer size per shape; levels animate toward random targets while playing
-const EQ_WIDTH = {bars: 21, spectrum: 30, segments: 23, solid: 30, wave: 30, ribbon: 30};
-const EQ_HEIGHT = 18;
-const EQ_LEVELS = 8;
-
 const ICONS = Gio.File.new_for_uri(import.meta.url).get_parent().get_child('icons');
 const icon = name => new Gio.FileIcon({file: ICONS.get_child(`${name}.svg`)});
-
-// Gradient for the accent: the top is shifted toward yellow and lighter, so #ff6a00 gives the original #ffc24a → #ff6a00
-function accentGradient(hex) {
-    const rgb = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
-    const [r, g, b] = rgb;
-    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min, l = (max + min) / 2;
-    const s = d ? d / (1 - Math.abs(2 * l - 1)) : 0;
-    const h = !d ? 0 : max === r ? (g - b) / d : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
-    const hue = (h * 60 + 15 + 360) % 360, light = Math.min(l + 0.14, 0.9);
-    const a = s * Math.min(light, 1 - light);
-    const k = n => (n + hue / 30) % 12;
-    return [[0, 8, 4].map(n => light - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1))), rgb];
-}
 
 function roundedRect(cr, x, y, w, h) {
     const r = Math.min(w, h) / 2;
@@ -149,7 +84,9 @@ class Island extends St.BoxLayout {
             pivot_point: new Graphene.Point({x: 0.5, y: 0.0}),
         });
         this._settings = settings;
-        this._player = null;
+        this._media = null;
+        this._mediaControls = null;
+        this._scrollVolumeHandler = null;
         this._hasMusic = false;
         this._expanded = false;
         this._shown = false;
@@ -176,7 +113,7 @@ class Island extends St.BoxLayout {
         this._cachedWidth = Math.max(0, settings.get_int('width'));
         this._cachedTextWidth = settings.get_int('text-width');
         this._cachedArtBorder = settings.get_string('art-border');
-        this._layouts = buildLayouts(settings);
+        this._layouts = buildLayouts(layoutConfig(settings));
         this._layout = this._layouts.compact;
         this._geometry = this._layout;
         this._slot = null;
@@ -184,9 +121,7 @@ class Island extends St.BoxLayout {
         this._restWidth = 0;
         this._artBackground = '';
         this._artCancellable = new Gio.Cancellable();
-        this._levels = new Array(EQ_LEVELS).fill(0);
-        this._targets = new Array(EQ_LEVELS).fill(0);
-        this._phase = 0;
+        this._eqModel = new VisualizerModel(EQ_LEVELS);
         this._accent = accentGradient(settings.get_string('accent-color'));
 
         this._row = new St.BoxLayout({vertical: false, y_align: Clutter.ActorAlign.CENTER, x_expand: true});
@@ -211,7 +146,7 @@ class Island extends St.BoxLayout {
         this._art.connect('button-release-event', () => {
             if (!this._expanded)
                 return Clutter.EVENT_PROPAGATE;
-            this._player?.raise();
+            this._mediaControls?.raise?.();
             return Clutter.EVENT_STOP;
         });
         this._row.add_child(this._art);
@@ -229,7 +164,7 @@ class Island extends St.BoxLayout {
         });
         this._source = new St.BoxLayout({style_class: 'di-source', visible: false, reactive: true});
         this._source.connect('button-release-event', () => {
-            this._player?.raise();
+            this._mediaControls?.raise?.();
             return Clutter.EVENT_STOP;
         });
         this._sourceIcon = new St.Icon({style_class: 'di-source-icon'});
@@ -255,11 +190,11 @@ class Island extends St.BoxLayout {
         this._eqTimeline.start();
 
         this._controls = new St.BoxLayout({visible: false, y_align: Clutter.ActorAlign.CENTER});
-        this._controls.add_child(this._button('previous', () => this._player?.previous()));
-        this._playButton = this._button('pause', () => this._player?.playPause());
+        this._controls.add_child(this._button('previous', () => this._mediaControls?.previous?.()));
+        this._playButton = this._button('pause', () => this._mediaControls?.playPause?.());
         this._playButton.add_style_class_name('di-play');
         this._controls.add_child(this._playButton);
-        this._controls.add_child(this._button('next', () => this._player?.next()));
+        this._controls.add_child(this._button('next', () => this._mediaControls?.next?.()));
         this._row.add_child(this._controls);
 
         this._indicatorBox = new St.BoxLayout({style_class: 'di-indicators', visible: false, y_align: Clutter.ActorAlign.CENTER});
@@ -293,17 +228,20 @@ class Island extends St.BoxLayout {
 
         this._seekBox = new St.BoxLayout({style_class: 'di-seek-box', visible: false, y_align: Clutter.ActorAlign.CENTER});
         this._seekElapsed = new St.Label({style_class: 'di-seek-time', text: '0:00', y_align: Clutter.ActorAlign.CENTER});
-        this._seekTrack = new St.Widget({
+        this._seekTrack = new St.BoxLayout({
             style_class: 'di-seek-track',
             x_expand: true,
             y_align: Clutter.ActorAlign.CENTER,
             reactive: true,
-            layout_manager: new Clutter.BinLayout(),
         });
-        this._seekFill = new St.Widget({style_class: 'di-seek-fill', width: 0});
+        this._seekFill = new St.Widget({
+            style_class: 'di-seek-fill',
+            width: 0,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
         this._seekTrack.add_child(this._seekFill);
         this._seekTrack.connect('button-release-event', (_actor, event) => {
-            if (!this._player || this._trackLengthUs <= 0)
+            if (!this._mediaControls || this._trackLengthUs <= 0)
                 return Clutter.EVENT_PROPAGATE;
             const [clickX] = event.get_coords();
             const [trackX] = this._seekTrack.get_transformed_position();
@@ -312,9 +250,9 @@ class Island extends St.BoxLayout {
                 return Clutter.EVENT_PROPAGATE;
             const ratio = Math.max(0, Math.min(1, (clickX - trackX) / trackW));
             const targetUs = Math.round(ratio * this._trackLengthUs);
-            seekPlayer(this._player, targetUs);
+            this._mediaControls.seek?.(targetUs);
             this._seekFill.width = Math.round(trackW * ratio);
-            this._seekElapsed.text = formatTime(targetUs);
+            this._seekElapsed.text = formatMicroseconds(targetUs);
             return Clutter.EVENT_STOP;
         });
         this._seekTotal = new St.Label({style_class: 'di-seek-time', text: '0:00', y_align: Clutter.ActorAlign.CENTER});
@@ -349,10 +287,13 @@ class Island extends St.BoxLayout {
             visible: false,
         });
         this._handle.connect('button-release-event', () => {
-            if (this._tucked)
+            if (this._tucked) {
                 this._untuck();
-            else
+            } else {
+                if (this._drawerOpen)
+                    this.hideDrawer();
                 this._tuck();
+            }
             return Clutter.EVENT_STOP;
         });
         this.add_child(this._handle);
@@ -483,14 +424,14 @@ class Island extends St.BoxLayout {
     _updateLayouts() {
         this._cachedHeight = Math.max(0, this._settings.get_int('height'));
         this._cachedWidth = Math.max(0, this._settings.get_int('width'));
-        this._layouts = buildLayouts(this._settings);
+        this._layouts = buildLayouts(layoutConfig(this._settings));
         this._refresh();
     }
 
     // Vinyl mode: the cover turns while playing and stops where it is when paused
     _syncSpin() {
         const enabled = this._settings.get_boolean('art-spin');
-        const spin = enabled && this._hasMusic && this._player?.status === 'Playing';
+        const spin = enabled && this._hasMusic && this._media?.status === 'Playing';
         if (spin === !!this._art.get_transition('di-spin'))
             return;
         if (spin) {
@@ -643,7 +584,7 @@ class Island extends St.BoxLayout {
                 this._setExpanded(false);
                 return Clutter.EVENT_STOP;
             }
-            this._player?.raise();
+            this._mediaControls?.raise?.();
             return Clutter.EVENT_STOP;
         }
 
@@ -654,7 +595,7 @@ class Island extends St.BoxLayout {
         }
 
         if (this._hasMusic) {
-            this._player?.raise();
+            this._mediaControls?.raise?.();
             return Clutter.EVENT_STOP;
         }
 
@@ -667,23 +608,30 @@ class Island extends St.BoxLayout {
         return button;
     }
 
-    // source is the app playing: {name, icon}
-    setPlayer(player, source) {
-        this._player = player;
-        this._playerSource = source;
-        this._hasMusic = !!player && !!player.trackTitle && player.status !== 'Stopped';
-        this._trackLengthUs = this._hasMusic ? getTrackLength(player) : 0;
+    setScrollVolumeHandler(handler) {
+        this._scrollVolumeHandler = handler;
+    }
+
+    // snapshot: {title, artists, coverUrl, status, lengthUs, source}, controls: {playPause, next, previous, raise, seek, getPosition, refreshLength}
+    setMedia(snapshot, controls) {
+        this._media = snapshot;
+        this._mediaControls = controls;
+        this._hasMusic = !!snapshot && !!snapshot.title && snapshot.status !== 'Stopped';
+        this._trackLengthUs = this._hasMusic ? (snapshot.lengthUs || 0) : 0;
+        if (this._hasMusic && this._trackLengthUs === 0)
+            this._refreshTrackLength(snapshot);
         if (this._hasMusic) {
-            this._seekTotal.text = formatTime(this._trackLengthUs);
-            this._playButton.child.gicon = icon(player.status === 'Playing' ? 'pause' : 'play');
+            const source = snapshot.source;
+            this._seekTotal.text = formatMicroseconds(this._trackLengthUs);
+            this._playButton.child.gicon = icon(snapshot.status === 'Playing' ? 'pause' : 'play');
             this._sourceIcon.gicon = toGicon(source?.icon);
             this._sourceLabel.text = source?.name ?? '';
             this._source.visible = this._expanded && !!source?.name;
-            const key = `${player.trackTitle}\n${player.trackArtists.join(', ')}\n${player.trackCoverUrl}`;
+            const key = `${snapshot.title}\n${snapshot.artists.join(', ')}\n${snapshot.coverUrl}`;
             if (key !== this._trackKey) {
                 this._trackKey = key;
-                this._swapTrack(player);
-            } else if (!player.trackCoverUrl && this._artIcon.visible) {
+                this._swapTrack(snapshot);
+            } else if (!snapshot.coverUrl && this._artIcon.visible) {
                 const fallback = source?.icon ?? 'audio-x-generic-symbolic';
                 this._artIcon.gicon = toGicon(fallback, 'audio-x-generic-symbolic');
             }
@@ -874,21 +822,43 @@ class Island extends St.BoxLayout {
         });
     }
 
-    toggleDrawer(title, items) {
+    toggleDrawer(title, items, opts = {}) {
         if (this._drawerOpen) {
             this.hideDrawer();
             return;
         }
+        this.refreshDrawer(title, items, opts);
+    }
+
+    refreshDrawer(title, items, opts = {}) {
         this._drawerBox.destroy_all_children();
-        const header = new St.Label({style_class: 'di-drawer-title', text: title});
-        this._drawerBox.add_child(header);
+        const headerRow = new St.BoxLayout({style_class: 'di-drawer-header', x_expand: true, y_align: Clutter.ActorAlign.CENTER});
+        const header = new St.Label({style_class: 'di-drawer-title', text: title, x_expand: true, y_align: Clutter.ActorAlign.CENTER});
+        headerRow.add_child(header);
+        if (opts.onClear) {
+            const clearBtn = new St.Button({style_class: 'di-drawer-clear', label: 'Clear', can_focus: false});
+            clearBtn.connect('clicked', () => opts.onClear());
+            headerRow.add_child(clearBtn);
+        }
+        this._drawerBox.add_child(headerRow);
         for (const item of items) {
+            const row = new St.BoxLayout({style_class: 'di-drawer-row', x_expand: true, y_align: Clutter.ActorAlign.CENTER});
             const btn = new St.Button({style_class: 'di-drawer-item', can_focus: false, x_expand: true});
             const lbl = new St.Label({text: item.label, y_align: Clutter.ActorAlign.CENTER});
             lbl.clutter_text.ellipsize = Pango.EllipsizeMode.END;
             btn.set_child(lbl);
             btn.connect('clicked', () => item.onClick?.());
-            this._drawerBox.add_child(btn);
+            row.add_child(btn);
+            if (item.onRemove) {
+                const delBtn = new St.Button({
+                    style_class: 'di-drawer-del',
+                    can_focus: false,
+                    child: new St.Icon({icon_name: 'window-close-symbolic', icon_size: 14}),
+                });
+                delBtn.connect('clicked', () => item.onRemove());
+                row.add_child(delBtn);
+            }
+            this._drawerBox.add_child(row);
         }
         this._drawerOpen = true;
         this._refresh();
@@ -930,6 +900,12 @@ class Island extends St.BoxLayout {
     _tuck() {
         if (this._tucked)
             return;
+        if (this._drawerOpen) {
+            this._drawerOpen = false;
+            this._drawerBox.visible = false;
+            this._drawerBox.destroy_all_children();
+        }
+        this._seekBox.visible = false;
         const monitor = Main.layoutManager.primaryMonitor;
         const targetY = monitor ? monitor.y : 0;
         this._row.ease({
@@ -987,6 +963,8 @@ class Island extends St.BoxLayout {
         this._morphing = false;
         this._row.visible = false;
         this._row.opacity = 0;
+        this._drawerBox.visible = false;
+        this._seekBox.visible = false;
         this._handle.visible = true;
         this._handle.opacity = 255;
         this.remove_style_class_name('di-island');
@@ -998,15 +976,26 @@ class Island extends St.BoxLayout {
 
     // Shows/hides each part for the current state, springing the island to its new size
     _refresh() {
-        const hasIndicators = this._indicators.size > 0;
-        const hideForFullscreen = this._inFullscreen && this._settings.get_boolean('hide-in-fullscreen');
-        const showMusic = this._hasMusic && !this._toastActive;
-        const alwaysOn = this._settings.get_boolean('always-on-live-activities');
-        const showIndicators = !this._toastActive && hasIndicators
-            && (alwaysOn || this._indicatorsPeeking || this._hasMusic || this._drawerOpen);
-        const splitPill = showMusic && showIndicators && !this._expanded && !this._slot
-            && !this._tucked && !hideForFullscreen && this._settings.get_boolean('enable-split-pill');
-        const hasContent = (showMusic || showIndicators) && !hideForFullscreen;
+        const {
+            showMusic,
+            showIndicators,
+            splitPill,
+            hasContent,
+            shown,
+        } = computeIslandVisibility({
+            hasMusic: this._hasMusic,
+            hasIndicators: this._indicators.size > 0,
+            toastActive: this._toastActive,
+            expanded: this._expanded,
+            inFullscreen: this._inFullscreen,
+            hideInFullscreen: this._settings.get_boolean('hide-in-fullscreen'),
+            tucked: this._tucked,
+            inSlot: !!this._slot,
+            alwaysOnLive: this._settings.get_boolean('always-on-live-activities'),
+            indicatorsPeeking: this._indicatorsPeeking,
+            drawerOpen: this._drawerOpen,
+            enableSplitPill: this._settings.get_boolean('enable-split-pill'),
+        });
 
         if (this._tucked && !this._toastActive) {
             this._secondaryPill?.hide();
@@ -1046,11 +1035,13 @@ class Island extends St.BoxLayout {
             this._toastBox.visible = this._toastActive;
             this._seekBox.visible = expanded && this._settings.get_boolean('show-seek-bar') && this._trackLengthUs > 0;
             this._drawerBox.visible = this._drawerOpen && !this._toastActive;
-            this._handle.visible = expanded && !this._slot;
+            this._handle.visible = (expanded || (this._drawerOpen && !this._toastActive)) && !this._slot;
         });
         this._syncSeekTimer();
-        this._setShown(hasContent || this._toastActive);
+        this._setShown(shown);
         this._fitSlot();
+        if (splitPill)
+            this._reposition();
     }
 
     _setShown(shown) {
@@ -1132,6 +1123,8 @@ class Island extends St.BoxLayout {
             return;
         this._expanded = expanded;
         if (expanded) {
+            if (this._hasMusic && this._trackLengthUs === 0)
+                this._refreshTrackLength(this._media);
             this._refresh();
             if (!this._hasMusic || this._toastActive)
                 return;
@@ -1176,70 +1169,88 @@ class Island extends St.BoxLayout {
         const delta = dir === Clutter.ScrollDirection.UP ? 1 : -1;
 
         if (action === 'volume') {
-            const mixer = Volume.getMixerControl();
-            const sink = mixer?.get_default_sink();
-            if (!sink)
+            const res = this._scrollVolumeHandler?.(delta);
+            if (!res)
                 return Clutter.EVENT_PROPAGATE;
-            const maxVol = mixer.get_vol_max_norm();
-            const step = Math.round(maxVol * 0.05);
-            const nextVol = Math.max(0, Math.min(maxVol, sink.volume + delta * step));
-            sink.volume = nextVol;
-            sink.push_volume();
-            if (sink.is_muted && delta > 0)
-                sink.change_is_muted(false);
-            const level = maxVol > 0 ? nextVol / maxVol : 0;
-            const iconName = level <= 0 ? 'audio-volume-muted-symbolic'
-                : level < 0.33 ? 'audio-volume-low-symbolic'
-                : level < 0.66 ? 'audio-volume-medium-symbolic'
-                : 'audio-volume-high-symbolic';
-            this.toast(iconName, null, {level, duration: 1500});
+            this.toast(res.iconName, null, {level: res.level, duration: 1500});
             return Clutter.EVENT_STOP;
         }
 
-        if (action === 'track' && this._player) {
+        if (action === 'track' && this._mediaControls) {
             const now = GLib.get_monotonic_time() / 1000;
             if (now - this._lastScrollTrackMs < 250)
                 return Clutter.EVENT_STOP;
             this._lastScrollTrackMs = now;
             if (delta > 0)
-                this._player.previous();
+                this._mediaControls.previous?.();
             else
-                this._player.next();
+                this._mediaControls.next?.();
             return Clutter.EVENT_STOP;
         }
         return Clutter.EVENT_PROPAGATE;
     }
 
     _syncSeekTimer() {
-        const active = this._expanded && this._hasMusic && !this._toastActive
-            && this._settings.get_boolean('show-seek-bar') && this._trackLengthUs > 0;
-        if (!active) {
+        const wantSeek = this._expanded && this._hasMusic && !this._toastActive
+            && this._settings.get_boolean('show-seek-bar');
+        if (!wantSeek) {
             if (this._seekId) {
                 GLib.source_remove(this._seekId);
                 this._seekId = 0;
             }
             return;
         }
+        if (this._trackLengthUs <= 0) {
+            if (!this._seekId) {
+                this._seekId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+                    if (!this._expanded || !this._hasMusic || !this._mediaControls?.refreshLength) {
+                        this._seekId = 0;
+                        return GLib.SOURCE_REMOVE;
+                    }
+                    this._refreshTrackLength(this._media, () => {
+                        if (this._seekId) {
+                            GLib.source_remove(this._seekId);
+                            this._seekId = 0;
+                        }
+                    });
+                    return GLib.SOURCE_CONTINUE;
+                });
+            }
+            return;
+        }
         this._updateSeekBar();
-        if (!this._seekId && this._player?.status === 'Playing') {
-            this._seekId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
+        if (!this._seekId && this._media?.status === 'Playing') {
+            this._seekId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
                 this._updateSeekBar();
                 return GLib.SOURCE_CONTINUE;
             });
-        } else if (this._seekId && this._player?.status !== 'Playing') {
+        } else if (this._seekId && this._media?.status !== 'Playing') {
             GLib.source_remove(this._seekId);
             this._seekId = 0;
         }
     }
 
-    _updateSeekBar() {
-        if (!this._player || this._trackLengthUs <= 0)
+    _refreshTrackLength(media, onUpdated = null) {
+        if (!media || !this._mediaControls?.refreshLength)
             return;
-        getPlayerPosition(this._player, posUs => {
+        this._mediaControls.refreshLength(len => {
+            if (this._media !== media || len <= 0 || this._trackLengthUs === len)
+                return;
+            this._trackLengthUs = len;
+            this._seekTotal.text = formatMicroseconds(len);
+            onUpdated?.();
+            this._refresh();
+        });
+    }
+
+    _updateSeekBar() {
+        if (!this._mediaControls?.getPosition || this._trackLengthUs <= 0)
+            return;
+        this._mediaControls.getPosition(posUs => {
             if (!this._seekTrack || this._trackLengthUs <= 0)
                 return;
             const ratio = Math.max(0, Math.min(1, posUs / this._trackLengthUs));
-            this._seekElapsed.text = formatTime(posUs);
+            this._seekElapsed.text = formatMicroseconds(posUs);
             const trackW = this._seekTrack.width;
             if (trackW > 0)
                 this._seekFill.width = Math.round(trackW * ratio);
@@ -1276,14 +1287,11 @@ class Island extends St.BoxLayout {
         const timeline = new Clutter.Timeline({actor: this, duration: SPRING_DURATION});
         timeline.connect('new-frame', () => {
             const p = spring(timeline.get_elapsed_time() / 1000);
-            this._applyGeometry({
-                radius: lerp(from.radius, to.radius, p),
-                topRadius: lerp(from.topRadius ?? from.radius, to.topRadius ?? to.radius, p),
-                padding: from.padding.map((v, i) => lerp(v, to.padding[i], p)),
-                spacing: lerp(from.spacing, to.spacing, p),
-                artSize: lerp(from.artSize, to.artSize, p),
-                artRadius: lerp(from.artRadius, to.artRadius, p),
-            }, lerp(fromWidth, toWidth, p), lerp(fromHeight, toHeight, p));
+            this._applyGeometry(
+                interpolateGeometry(from, to, p, to),
+                lerp(fromWidth, toWidth, p),
+                lerp(fromHeight, toHeight, p)
+            );
         });
         timeline.connect('stopped', (t, finished) => {
             this._morphing = false;
@@ -1325,11 +1333,11 @@ class Island extends St.BoxLayout {
         }
     }
 
-    _swapTrack(player) {
+    _swapTrack(snapshot) {
         const apply = () => this._morph(() => {
-            this._title.text = player.trackTitle;
-            this._artist.text = player.trackArtists.join(', ');
-            this._setArt(player.trackCoverUrl);
+            this._title.text = snapshot.title;
+            this._artist.text = snapshot.artists.join(', ');
+            this._setArt(snapshot.coverUrl);
         });
         if (!this._shown || !this._text.visible) {
             apply();
@@ -1401,7 +1409,7 @@ class Island extends St.BoxLayout {
         if (uri) {
             this._artIcon.visible = false;
         } else {
-            const fallback = this._playerSource?.icon ?? 'audio-x-generic-symbolic';
+            const fallback = this._media?.source?.icon ?? 'audio-x-generic-symbolic';
             this._artIcon.gicon = toGicon(fallback, 'audio-x-generic-symbolic');
             this._artIcon.visible = true;
         }
@@ -1418,8 +1426,7 @@ class Island extends St.BoxLayout {
     }
 
     _tickEq() {
-        const playing = this._player?.status === 'Playing';
-        this._targets = this._targets.map(() => playing ? 0.15 + Math.random() * 0.85 : 0);
+        this._eqModel.tick(this._media?.status === 'Playing');
         return GLib.SOURCE_CONTINUE;
     }
 
@@ -1427,25 +1434,8 @@ class Island extends St.BoxLayout {
     _stepEq(dt) {
         if (!this._eq.visible)
             return;
-        const playing = this._player?.status === 'Playing';
-        const ease = 1 - Math.exp(-dt * 10);
-        let moving = playing;
-        this._levels = this._levels.map((level, i) => {
-            const next = level + (this._targets[i] - level) * ease;
-            moving ||= Math.abs(next - level) > 0.001;
-            return next;
-        });
-        if (playing)
-            this._phase += dt * 5;
-        if (moving)
+        if (this._eqModel.step(dt, this._media?.status === 'Playing'))
             this._eq.queue_repaint();
-    }
-
-    // Level at x (0..1) between the sample points, cosine-smoothed
-    _levelAt(x) {
-        const t = x * (EQ_LEVELS - 1), i = Math.min(Math.floor(t), EQ_LEVELS - 2);
-        const f = (1 - Math.cos((t - i) * Math.PI)) / 2;
-        return lerp(this._levels[i], this._levels[i + 1], f);
     }
 
     _drawEq(area) {
@@ -1456,7 +1446,8 @@ class Island extends St.BoxLayout {
         gradient.addColorStopRGB(0, ...top);
         gradient.addColorStopRGB(1, ...bottom);
         cr.setSource(gradient);
-        const levels = this._levels;
+        const levels = this._eqModel.levels;
+        const phase = this._eqModel.phase;
         const taper = x => Math.sin(Math.PI * x);
 
         switch (this._settings.get_string('eq-style')) {
@@ -1480,7 +1471,7 @@ class Island extends St.BoxLayout {
         case 'solid':
             cr.moveTo(0, h);
             for (let x = 0; x <= w; x++)
-                cr.lineTo(x, h - 1 - this._levelAt(x / w) * (h - 1) * Math.sqrt(taper(x / w)));
+                cr.lineTo(x, h - 1 - this._eqModel.levelAt(x / w) * (h - 1) * Math.sqrt(taper(x / w)));
             cr.lineTo(w, h);
             cr.fill();
             break;
@@ -1489,14 +1480,14 @@ class Island extends St.BoxLayout {
             cr.setLineWidth(2);
             cr.setLineCap(Cairo.LineCap.ROUND);
             for (let x = 1; x < w; x++)
-                cr.lineTo(x, h / 2 + amp * Math.sin(x / w * 3 * Math.PI + this._phase) * taper(x / w));
+                cr.lineTo(x, h / 2 + amp * Math.sin(x / w * 3 * Math.PI + phase) * taper(x / w));
             cr.stroke();
             break;
         }
         case 'ribbon': {
             // Band mirrored around the middle, rippling as it plays
-            const half = x => (0.75 + this._levelAt(x) * (h / 2 - 1)) * taper(x) *
-                (0.75 + 0.25 * Math.sin(x * 2 * Math.PI + this._phase));
+            const half = x => (0.75 + this._eqModel.levelAt(x) * (h / 2 - 1)) * taper(x) *
+                (0.75 + 0.25 * Math.sin(x * 2 * Math.PI + phase));
             for (let x = 0; x <= w; x++)
                 cr.lineTo(x, h / 2 - half(x / w));
             for (let x = w; x >= 0; x--)
@@ -1532,33 +1523,35 @@ class Island extends St.BoxLayout {
         const monitor = Main.layoutManager.primaryMonitor;
         if (!monitor)
             return;
-        const [vertical, horizontal] = this._settings.get_string('position').split('-');
-        const margin = this._settings.get_int('margin');
         const width = this.width > 0 ? this.width : this.get_preferred_width(-1)[1];
         const height = this.height > 0 ? this.height : this.get_preferred_height(width)[1];
-        let x = monitor.x + Math.round((monitor.width - width) / 2);
-        if (horizontal === 'left')
-            x = monitor.x + margin;
-        else if (horizontal === 'right')
-            x = monitor.x + monitor.width - width - margin;
-
-        if (this._tucked && !this._toastActive) {
-            this.set_position(x, monitor.y);
-            return;
-        }
-
         const hasTopBar = Main.panel && Main.panel.visible && Math.abs(Main.panel.y - monitor.y) < 5;
-        const topOffset = hasTopBar ? Main.panel.height : 0;
-        const y = vertical === 'top'
-            ? monitor.y + topOffset + margin
-            : monitor.y + monitor.height - height - margin;
-        this.set_position(x, y);
-        if (this._secondaryPill?.visible) {
+        const pos = computeIslandPosition({
+            monitor,
+            position: this._settings.get_string('position'),
+            margin: this._settings.get_int('margin'),
+            width,
+            height,
+            tucked: this._tucked,
+            toastActive: this._toastActive,
+            topBarHeight: hasTopBar ? Main.panel.height : 0,
+        });
+        if (!pos)
+            return;
+        this.set_position(pos.x, pos.y);
+        if (this._secondaryPill?.visible && !(this._tucked && !this._toastActive)) {
             const pillW = this._secondaryPill.width || this._secondaryPill.get_preferred_width(-1)[1];
             const pillH = this._secondaryPill.height || this._secondaryPill.get_preferred_height(pillW)[1];
-            const pillX = horizontal === 'right' ? x - pillW - 8 : x + width + 8;
-            const pillY = y + Math.round((height - pillH) / 2);
-            this._secondaryPill.set_position(pillX, pillY);
+            const pillPos = computeSecondaryPillPosition({
+                x: pos.x,
+                y: pos.y,
+                width,
+                height,
+                horizontal: pos.horizontal,
+                pillWidth: pillW,
+                pillHeight: pillH,
+            });
+            this._secondaryPill.set_position(pillPos.x, pillPos.y);
         }
     }
 });

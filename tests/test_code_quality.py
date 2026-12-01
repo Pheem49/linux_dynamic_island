@@ -65,6 +65,20 @@ class TestDynamicIslandCodeQuality(unittest.TestCase):
         for key in expected_keys:
             self.assertIn(key, defined_keys, f"Expected key '{key}' missing from schema")
 
+        with open(os.path.join(self.root, 'prefs.js'), 'r', encoding='utf-8') as f:
+            prefs_src = f.read()
+        for key in defined_keys:
+            self.assertIn(f"'{key}'", prefs_src, f"Schema key '{key}' not referenced in prefs.js")
+
+    def test_pure_module_unit_tests(self):
+        """Run Node unit tests covering pure lib/* domain modules."""
+        res = subprocess.run(
+            ['node', '--test', os.path.join(self.root, 'tests', 'test_unit.mjs')],
+            capture_output=True,
+            text=True
+        )
+        self.assertEqual(res.returncode, 0, f"Unit tests failed:\n{res.stdout}\n{res.stderr}")
+
     def test_javascript_syntax(self):
         """Validate syntax for all JavaScript files using node -c."""
         js_files = [
@@ -83,6 +97,14 @@ class TestDynamicIslandCodeQuality(unittest.TestCase):
             'sources/task_monitor.js',
             'sources/clipboard.js',
             'sources/system_status.js',
+            'lib/audio_control.js',
+            'lib/clipboard_history.js',
+            'lib/dbus_service.js',
+            'lib/format.js',
+            'lib/layout.js',
+            'lib/notification_filter.js',
+            'lib/timer_engine.js',
+            'lib/visualizer.js',
         ]
         for rel_path in js_files:
             full_path = os.path.join(self.root, rel_path)

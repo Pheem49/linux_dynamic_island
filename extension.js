@@ -1,6 +1,7 @@
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {Island} from './island.js';
+import {adjustOutputVolume} from './lib/audio_control.js';
 import {BatterySource} from './sources/battery.js';
 import {BluetoothSource} from './sources/bluetooth.js';
 import {MediaSource} from './sources/media.js';
@@ -33,6 +34,7 @@ export default class DynamicIslandExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._island = new Island(this._settings);
+        this._island.setScrollVolumeHandler(adjustOutputVolume);
         this._sources = SOURCES.map(Source => new Source(this._island, this._settings));
     }
 

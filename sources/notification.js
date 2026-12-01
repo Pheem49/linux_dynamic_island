@@ -1,6 +1,8 @@
 import Gio from 'gi://Gio';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+import {processNotification} from '../lib/notification_filter.js';
+
 // Shows desktop and application notifications in the Dynamic Island
 export class NotificationSource {
     constructor(island, settings) {
@@ -81,51 +83,21 @@ export class NotificationSource {
 
         this._observeNotification(source, notification);
 
-        const cleanText = text => text
-            ? String(text)
-                .replace(/<[^>]+>/g, '')
-                .replace(/&amp;/g, '&')
-                .replace(/&lt;/g, '<')
-                .replace(/&gt;/g, '>')
-                .replace(/&quot;/g, '"')
-                .replace(/&#39;/g, "'")
-                .trim()
-            : '';
-
-        let title = cleanText(notification.title ?? '');
-        let body = cleanText(notification.bannerBodyText ?? notification.body ?? '');
-
-        if (!title)
-            title = cleanText(source.title ?? (source.app ? source.app.get_name() : '') ?? '');
-
-        if (!title && body) {
-            title = body;
-            body = '';
-        } else if (!title) {
-            title = 'Notification';
-        }
-
-        // Dedup: avoid re-toasting the identical notification content within 1.5s
-        const contentKey = `${title}\0${body}`;
-        const now = Date.now();
-        const lastToast = this._recentNotifications.get(notification);
-        if (lastToast && lastToast.key === contentKey && (now - lastToast.time) < 1500)
+        const filtered = processNotification(
+            {
+                rawTitle: notification.title,
+                rawBody: notification.bannerBodyText ?? notification.body,
+                fallbackTitle: source.title ?? (source.app ? source.app.get_name() : ''),
+                appCandidates: [source.app?.get_id?.(), source.app?.get_name?.(), source.title],
+            },
+            this._settings.get_strv('notification-blocked-apps'),
+            this._recentNotifications,
+            notification,
+            Date.now()
+        );
+        if (!filtered)
             return;
-        this._recentNotifications.set(notification, {key: contentKey, time: now});
-
-        const blocked = (this._settings.get_strv('notification-blocked-apps') ?? [])
-            .map(s => s.trim().toLowerCase())
-            .filter(Boolean);
-        if (blocked.length > 0) {
-            const candidates = [
-                source.app?.get_id?.(),
-                source.app?.get_name?.(),
-                source.title,
-                title,
-            ].filter(Boolean).map(s => String(s).toLowerCase());
-            if (candidates.some(c => blocked.some(b => c === b || c.includes(b))))
-                return;
-        }
+        const {title, body} = filtered;
 
         const icon = notification.gicon ??
                      source.icon ??

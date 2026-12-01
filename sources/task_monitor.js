@@ -1,4 +1,4 @@
-import Gio from 'gi://Gio';
+import {exportDbusService} from '../lib/dbus_service.js';
 
 const DBUS_IFACE = `
 <node>
@@ -27,9 +27,7 @@ export class TaskMonitorSource {
         this._island = island;
         this._settings = settings;
         this._tasks = new Map();
-
-        this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE, this);
-        this._dbus.export(Gio.DBus.session, '/org/gnome/Shell/Extensions/DynamicIsland/Tasks');
+        this._dbus = exportDbusService(DBUS_IFACE, '/org/gnome/Shell/Extensions/DynamicIsland/Tasks', this);
 
         this._settings.connectObject('changed::show-task-monitor', () => this._sync(), this);
     }
