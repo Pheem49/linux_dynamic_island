@@ -42,6 +42,10 @@ test('layout math: spring, buildLayouts, interpolateGeometry, and positioning', 
         computeSecondaryPillPosition({x: 860, y: 34, width: 200, height: 36, horizontal: 'center', pillWidth: 50, pillHeight: 28}),
         {x: 1068, y: 38}
     );
+    assert.deepEqual(
+        computeSecondaryPillPosition({x: 860, y: 34, width: 200, height: 36, horizontal: 'center', pillWidth: 50, pillHeight: 28, side: 'left'}),
+        {x: 802, y: 38}
+    );
 });
 
 test('computeIslandVisibility handles split-pill, fullscreen, and always-on-live-activities', () => {

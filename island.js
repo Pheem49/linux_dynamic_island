@@ -16,6 +16,7 @@ import {
 import {EQ_WIDTH, EQ_HEIGHT, EQ_LEVELS, accentGradient, VisualizerModel} from './lib/visualizer.js';
 
 const BAR_W = 170;
+const INDICATOR_PRIORITY = ['recording', 'tasks', 'progress', 'timer', 'privacy', 'dnd', 'clipboard'];
 
 function layoutConfig(settings) {
     return {
@@ -264,21 +265,8 @@ class Island extends St.BoxLayout {
         this._drawerBox = new St.BoxLayout({style_class: 'di-drawer', vertical: true, visible: false});
         this.add_child(this._drawerBox);
 
-        this._secondaryPill = new St.Button({
-            style_class: 'di-secondary-pill',
-            reactive: true,
-            visible: false,
-            can_focus: false,
-        });
-        this._secondaryPillBox = new St.BoxLayout({style_class: 'di-chip-box'});
-        this._secondaryPillIcon = new St.Icon({style_class: 'di-chip-icon'});
-        this._secondaryPillLabel = new St.Label({style_class: 'di-chip-label', y_align: Clutter.ActorAlign.CENTER});
-        this._secondaryPillBox.add_child(this._secondaryPillIcon);
-        this._secondaryPillBox.add_child(this._secondaryPillLabel);
-        this._secondaryPill.set_child(this._secondaryPillBox);
-        this._secondaryPillAction = null;
-        this._secondaryPill.connect('clicked', () => this._secondaryPillAction?.());
-        Main.layoutManager.addChrome(this._secondaryPill);
+        this._secondaryPill = this._createWingPill();
+        this._leftPill = this._createWingPill();
 
         this._handle = new St.Widget({
             style_class: 'di-handle',
@@ -382,8 +370,10 @@ class Island extends St.BoxLayout {
             this._seekId = 0;
         }
         this._clearIndicatorHideTimer();
-        this._secondaryPill?.destroy();
+        this._secondaryPill?.button.destroy();
         this._secondaryPill = null;
+        this._leftPill?.button.destroy();
+        this._leftPill = null;
         this._timeline?.stop();
         this._artCancellable.cancel();
         global.display.disconnectObject(this);
@@ -602,6 +592,59 @@ class Island extends St.BoxLayout {
         return Clutter.EVENT_STOP;
     }
 
+    _createWingPill() {
+        const button = new St.Button({
+            style_class: 'di-secondary-pill',
+            reactive: true,
+            visible: false,
+            can_focus: false,
+        });
+        const box = new St.BoxLayout({style_class: 'di-chip-box'});
+        const iconActor = new St.Icon({style_class: 'di-chip-icon'});
+        const label = new St.Label({style_class: 'di-chip-label', y_align: Clutter.ActorAlign.CENTER});
+        box.add_child(iconActor);
+        box.add_child(label);
+        button.set_child(box);
+        const wing = {button, icon: iconActor, label, action: null};
+        button.connect('clicked', () => wing.action?.());
+        Main.layoutManager.addChrome(button);
+        return wing;
+    }
+
+    _updateWingPill(wing, opts) {
+        if (!wing)
+            return;
+        if (!opts) {
+            wing.action = null;
+            wing.button.hide();
+            return;
+        }
+        wing.icon.gicon = toGicon(opts.icon);
+        wing.icon.style = opts.color ? `color: ${opts.color};` : null;
+        wing.label.text = opts.text ?? '';
+        wing.label.visible = !!opts.text;
+        wing.action = opts.onClick ?? null;
+        wing.button.show();
+    }
+
+    _positionWingPill(wing, pos, width, height, side) {
+        if (!wing?.button.visible)
+            return;
+        const pillW = wing.button.width || wing.button.get_preferred_width(-1)[1];
+        const pillH = wing.button.height || wing.button.get_preferred_height(pillW)[1];
+        const pillPos = computeSecondaryPillPosition({
+            x: pos.x,
+            y: pos.y,
+            width,
+            height,
+            horizontal: pos.horizontal,
+            pillWidth: pillW,
+            pillHeight: pillH,
+            side,
+        });
+        wing.button.set_position(pillPos.x, pillPos.y);
+    }
+
     _button(name, callback) {
         const button = new St.Button({style_class: 'di-btn', child: new St.Icon({gicon: icon(name)})});
         button.connect('clicked', callback);
@@ -791,7 +834,7 @@ class Island extends St.BoxLayout {
         icon.style = opts.color ? `color: ${opts.color};` : null;
         label.text = opts.text ?? '';
         label.visible = !!opts.text;
-        if (added || this._secondaryPill?.visible)
+        if (added || this._secondaryPill?.button.visible || this._leftPill?.button.visible)
             this._refresh();
         if (added || label.text !== '' || !this._settings.get_boolean('always-on-live-activities'))
             this._peekIndicators();
@@ -998,22 +1041,24 @@ class Island extends St.BoxLayout {
         });
 
         if (this._tucked && !this._toastActive) {
-            this._secondaryPill?.hide();
+            this._updateWingPill(this._secondaryPill, null);
+            this._updateWingPill(this._leftPill, null);
             this._morphTucked();
             this._setShown(hasContent);
             return;
         }
 
         if (splitPill) {
-            const firstOpts = this._indicatorData.values().next().value;
-            this._secondaryPillIcon.gicon = toGicon(firstOpts.icon);
-            this._secondaryPillIcon.style = firstOpts.color ? `color: ${firstOpts.color};` : null;
-            this._secondaryPillLabel.text = firstOpts.text ?? '';
-            this._secondaryPillLabel.visible = !!firstOpts.text;
-            this._secondaryPillAction = firstOpts.onClick ?? null;
-            this._secondaryPill.show();
+            const sortedKeys = [...this._indicatorData.keys()].sort((a, b) => {
+                const ia = INDICATOR_PRIORITY.indexOf(a);
+                const ib = INDICATOR_PRIORITY.indexOf(b);
+                return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+            });
+            this._updateWingPill(this._secondaryPill, this._indicatorData.get(sortedKeys[0]));
+            this._updateWingPill(this._leftPill, sortedKeys.length >= 2 ? this._indicatorData.get(sortedKeys[1]) : null);
         } else {
-            this._secondaryPill?.hide();
+            this._updateWingPill(this._secondaryPill, null);
+            this._updateWingPill(this._leftPill, null);
         }
 
         this._morph(() => {
@@ -1539,19 +1584,12 @@ class Island extends St.BoxLayout {
         if (!pos)
             return;
         this.set_position(pos.x, pos.y);
-        if (this._secondaryPill?.visible && !(this._tucked && !this._toastActive)) {
-            const pillW = this._secondaryPill.width || this._secondaryPill.get_preferred_width(-1)[1];
-            const pillH = this._secondaryPill.height || this._secondaryPill.get_preferred_height(pillW)[1];
-            const pillPos = computeSecondaryPillPosition({
-                x: pos.x,
-                y: pos.y,
-                width,
-                height,
-                horizontal: pos.horizontal,
-                pillWidth: pillW,
-                pillHeight: pillH,
-            });
-            this._secondaryPill.set_position(pillPos.x, pillPos.y);
+        if (!(this._tucked && !this._toastActive)) {
+            this._positionWingPill(this._secondaryPill, pos, width, height, pos.horizontal === 'right' ? 'left' : 'right');
+            if (pos.horizontal === 'center')
+                this._positionWingPill(this._leftPill, pos, width, height, 'left');
+            else
+                this._leftPill?.button.hide();
         }
     }
 });
