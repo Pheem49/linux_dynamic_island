@@ -1,19 +1,83 @@
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
 import {MprisPlayer} from 'resource:///org/gnome/shell/ui/mpris.js';
 
 const MPRIS_PREFIX = 'org.mpris.MediaPlayer2.';
 
+export function getTrackLength(player) {
+    const len = player?._playerProxy?.Metadata?.['mpris:length']?.deepUnpack?.() ?? 0;
+    return typeof len === 'number' && len > 0 ? len : 0;
+}
+
+export function getPlayerPosition(player, callback) {
+    const proxy = player?._playerProxy;
+    if (!proxy) {
+        callback(0);
+        return;
+    }
+    Gio.DBus.session.call(
+        proxy.g_name,
+        proxy.g_object_path,
+        'org.freedesktop.DBus.Properties',
+        'Get',
+        new GLib.Variant('(ss)', ['org.mpris.MediaPlayer2.Player', 'Position']),
+        null,
+        Gio.DBusCallFlags.NONE,
+        -1,
+        null,
+        (conn, res) => {
+            try {
+                const [val] = conn.call_finish(res).deepUnpack();
+                const pos = val?.deepUnpack?.() ?? 0;
+                callback(typeof pos === 'number' && pos >= 0 ? pos : 0);
+            } catch {
+                callback(0);
+            }
+        }
+    );
+}
+
+export function seekPlayer(player, positionUs) {
+    const proxy = player?._playerProxy;
+    if (!proxy)
+        return;
+    const trackId = player._playerProxy?.Metadata?.['mpris:trackid']?.deepUnpack?.()
+        || '/org/mpris/MediaPlayer2/TrackList/NoTrack';
+    proxy.call(
+        'SetPosition',
+        new GLib.Variant('(ox)', [trackId, Math.max(0, Math.round(positionUs))]),
+        Gio.DBusCallFlags.NONE,
+        -1,
+        null,
+        null
+    );
+}
+
 const findApp = name => {
-    const id = name && Shell.AppSystem.search(name)[0]?.[0];
-    return id ? Shell.AppSystem.get_default().lookup_app(id) : null;
+    if (!name)
+        return null;
+    const sys = Shell.AppSystem.get_default();
+    const id = Shell.AppSystem.search(name)[0]?.[0];
+    if (id)
+        return sys.lookup_app(id);
+    const clean = name.toLowerCase().replace(/\s+web\s+browser|\s+browser/g, '').trim();
+    const cleanId = clean ? Shell.AppSystem.search(clean)[0]?.[0] : null;
+    if (cleanId)
+        return sys.lookup_app(cleanId);
+    return null;
 };
 
 // Name and icon of the app playing. Browsers don't report their app (no DesktopEntry), so it's looked up by the
 // player's name; YouTube is recognized from the track URL when the player sends one.
 function sourceOf(player) {
     const identity = player._mprisProxy?.Identity ?? '';
-    const app = player.app ?? findApp(identity);
+    let app = player.app ?? findApp(identity);
+    if (!app && player._busName) {
+        const parts = player._busName.replace(MPRIS_PREFIX, '').split('.');
+        if (parts[0])
+            app = findApp(parts[0]);
+    }
     const url = player._playerProxy?.Metadata?.['xesam:url']?.deepUnpack() ?? '';
     return {
         name: /youtube\.com|youtu\.be/.test(url) ? 'YouTube' : app?.get_name() ?? identity,

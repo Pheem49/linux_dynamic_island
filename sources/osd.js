@@ -33,7 +33,10 @@ export class OsdSource {
                 if (typeof icon !== 'string' && !(icon instanceof Gio.Icon))
                     throw new Error(`unexpected icon ${icon}`);
                 const hasLevel = Number.isFinite(level);
-                this._island.toast(icon, hasLevel ? '' : String(label ?? ''), {level: hasLevel ? level : null, duration: 1500});
+                const text = hasLevel ? '' : String(label ?? '').trim();
+                if (!hasLevel && !text && !icon)
+                    return;
+                this._island.toast(icon, text, {level: hasLevel ? level : null, duration: 1500});
             } catch (e) {
                 console.warn(`Dynamic Island: OSD integration failed, using the shell OSD: ${e}`);
                 originalShow.apply(osd, args);

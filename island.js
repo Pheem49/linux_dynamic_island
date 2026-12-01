@@ -7,6 +7,16 @@ import Graphene from 'gi://Graphene';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as Volume from 'resource:///org/gnome/shell/ui/status/volume.js';
+
+import {getTrackLength, getPlayerPosition, seekPlayer} from './sources/media.js';
+
+const formatTime = us => {
+    const secs = Math.max(0, Math.floor((us || 0) / 1e6));
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return `${mins}:${rem.toString().padStart(2, '0')}`;
+};
 
 const BAR_W = 170;
 const SPACING = 12;
@@ -101,7 +111,30 @@ function roundedRect(cr, x, y, w, h) {
     cr.closePath();
 }
 
-const toGicon = icon => typeof icon === 'string' ? new Gio.ThemedIcon({name: icon}) : icon;
+function toGicon(icon, fallback = null) {
+    if (!icon)
+        return fallback ? new Gio.ThemedIcon({name: fallback}) : null;
+    if (typeof icon !== 'string') {
+        if (icon instanceof Gio.Icon)
+            return icon;
+        return fallback ? new Gio.ThemedIcon({name: fallback}) : null;
+    }
+    const trimmed = icon.trim();
+    if (!trimmed)
+        return fallback ? new Gio.ThemedIcon({name: fallback}) : null;
+    if (trimmed.startsWith('/') || trimmed.startsWith('file://')) {
+        try {
+            return Gio.FileIcon.new(Gio.File.new_for_commandline_arg(trimmed));
+        } catch {
+            return fallback ? new Gio.ThemedIcon({name: fallback}) : null;
+        }
+    }
+    try {
+        return Gio.Icon.new_for_string(trimmed);
+    } catch {
+        return new Gio.ThemedIcon({name: trimmed});
+    }
+}
 
 export const Island = GObject.registerClass(
 class Island extends St.BoxLayout {
@@ -122,6 +155,10 @@ class Island extends St.BoxLayout {
         this._shown = false;
         this._trackKey = null;
         this._indicators = new Map();
+        this._indicatorData = new Map();
+        this._drawerOpen = false;
+        this._indicatorsPeeking = true;
+        this._indicatorAutoHideId = 0;
         this._activeNotification = null;
         this._toastActive = false;
         this._inFullscreen = false;
@@ -130,6 +167,9 @@ class Island extends St.BoxLayout {
         this._isDragging = false;
         this._toastId = 0;
         this._hoverId = 0;
+        this._seekId = 0;
+        this._trackLengthUs = 0;
+        this._lastScrollTrackMs = 0;
         this._timeline = null;
         this._morphing = false;
         this._cachedHeight = Math.max(0, settings.get_int('height'));
@@ -152,11 +192,22 @@ class Island extends St.BoxLayout {
         this._row = new St.BoxLayout({vertical: false, y_align: Clutter.ActorAlign.CENTER, x_expand: true});
         this.add_child(this._row);
 
+        this._artIcon = new St.Icon({
+            style_class: 'di-art-icon',
+            icon_size: 16,
+            pivot_point: new Graphene.Point({x: 0.5, y: 0.5}),
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
         this._art = new St.Bin({
             style_class: 'di-art',
             pivot_point: new Graphene.Point({x: 0.5, y: 0.5}),
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
             reactive: true,
         });
+        this._art.set_child(this._artIcon);
         this._art.connect('button-release-event', () => {
             if (!this._expanded)
                 return Clutter.EVENT_PROPAGATE;
@@ -232,11 +283,64 @@ class Island extends St.BoxLayout {
         this._toastSubLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
         this._toastTextBox.add_child(this._toastLabel);
         this._toastTextBox.add_child(this._toastSubLabel);
+        this._toastActionsBox = new St.BoxLayout({style_class: 'di-toast-actions', visible: false});
+        this._toastTextBox.add_child(this._toastActionsBox);
 
         this._toastBox.add_child(this._toastIcon);
         this._toastBox.add_child(this._toastBar);
         this._toastBox.add_child(this._toastTextBox);
         this._row.add_child(this._toastBox);
+
+        this._seekBox = new St.BoxLayout({style_class: 'di-seek-box', visible: false, y_align: Clutter.ActorAlign.CENTER});
+        this._seekElapsed = new St.Label({style_class: 'di-seek-time', text: '0:00', y_align: Clutter.ActorAlign.CENTER});
+        this._seekTrack = new St.Widget({
+            style_class: 'di-seek-track',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+            reactive: true,
+            layout_manager: new Clutter.BinLayout(),
+        });
+        this._seekFill = new St.Widget({style_class: 'di-seek-fill', width: 0});
+        this._seekTrack.add_child(this._seekFill);
+        this._seekTrack.connect('button-release-event', (_actor, event) => {
+            if (!this._player || this._trackLengthUs <= 0)
+                return Clutter.EVENT_PROPAGATE;
+            const [clickX] = event.get_coords();
+            const [trackX] = this._seekTrack.get_transformed_position();
+            const trackW = this._seekTrack.width;
+            if (trackW <= 0)
+                return Clutter.EVENT_PROPAGATE;
+            const ratio = Math.max(0, Math.min(1, (clickX - trackX) / trackW));
+            const targetUs = Math.round(ratio * this._trackLengthUs);
+            seekPlayer(this._player, targetUs);
+            this._seekFill.width = Math.round(trackW * ratio);
+            this._seekElapsed.text = formatTime(targetUs);
+            return Clutter.EVENT_STOP;
+        });
+        this._seekTotal = new St.Label({style_class: 'di-seek-time', text: '0:00', y_align: Clutter.ActorAlign.CENTER});
+        this._seekBox.add_child(this._seekElapsed);
+        this._seekBox.add_child(this._seekTrack);
+        this._seekBox.add_child(this._seekTotal);
+        this.add_child(this._seekBox);
+
+        this._drawerBox = new St.BoxLayout({style_class: 'di-drawer', vertical: true, visible: false});
+        this.add_child(this._drawerBox);
+
+        this._secondaryPill = new St.Button({
+            style_class: 'di-secondary-pill',
+            reactive: true,
+            visible: false,
+            can_focus: false,
+        });
+        this._secondaryPillBox = new St.BoxLayout({style_class: 'di-chip-box'});
+        this._secondaryPillIcon = new St.Icon({style_class: 'di-chip-icon'});
+        this._secondaryPillLabel = new St.Label({style_class: 'di-chip-label', y_align: Clutter.ActorAlign.CENTER});
+        this._secondaryPillBox.add_child(this._secondaryPillIcon);
+        this._secondaryPillBox.add_child(this._secondaryPillLabel);
+        this._secondaryPill.set_child(this._secondaryPillBox);
+        this._secondaryPillAction = null;
+        this._secondaryPill.connect('clicked', () => this._secondaryPillAction?.());
+        Main.layoutManager.addChrome(this._secondaryPill);
 
         this._handle = new St.Widget({
             style_class: 'di-handle',
@@ -258,6 +362,7 @@ class Island extends St.BoxLayout {
         this._applyGeometry(this._compact());
 
         this.connect('notify::hover', () => this._onHover());
+        this.connect('scroll-event', (_actor, event) => this._onScroll(event));
         this.connect('notify::width', () => {
             if (!this._morphing)
                 this._reposition();
@@ -274,6 +379,17 @@ class Island extends St.BoxLayout {
         }, this);
         settings.connectObject(
             'changed::hide-in-fullscreen', () => this._refresh(),
+            'changed::always-on-live-activities', () => {
+                if (settings.get_boolean('always-on-live-activities')) {
+                    this._clearIndicatorHideTimer();
+                    this._indicatorsPeeking = true;
+                } else {
+                    this._peekIndicators();
+                }
+                this._refresh();
+            },
+            'changed::show-seek-bar', () => this._refresh(),
+            'changed::enable-split-pill', () => this._refresh(),
             'changed::position', () => this._place(),
             'changed::eq-style', () => this._setEqStyle(),
             'changed::width', () => this._updateLayouts(),
@@ -320,6 +436,13 @@ class Island extends St.BoxLayout {
             GLib.source_remove(this._toastId);
         if (this._hoverId)
             GLib.source_remove(this._hoverId);
+        if (this._seekId) {
+            GLib.source_remove(this._seekId);
+            this._seekId = 0;
+        }
+        this._clearIndicatorHideTimer();
+        this._secondaryPill?.destroy();
+        this._secondaryPill = null;
         this._timeline?.stop();
         this._artCancellable.cancel();
         global.display.disconnectObject(this);
@@ -547,16 +670,22 @@ class Island extends St.BoxLayout {
     // source is the app playing: {name, icon}
     setPlayer(player, source) {
         this._player = player;
+        this._playerSource = source;
         this._hasMusic = !!player && !!player.trackTitle && player.status !== 'Stopped';
+        this._trackLengthUs = this._hasMusic ? getTrackLength(player) : 0;
         if (this._hasMusic) {
+            this._seekTotal.text = formatTime(this._trackLengthUs);
             this._playButton.child.gicon = icon(player.status === 'Playing' ? 'pause' : 'play');
-            this._sourceIcon.gicon = toGicon(source.icon);
-            this._sourceLabel.text = source.name;
-            this._source.visible = this._expanded && !!source.name;
+            this._sourceIcon.gicon = toGicon(source?.icon);
+            this._sourceLabel.text = source?.name ?? '';
+            this._source.visible = this._expanded && !!source?.name;
             const key = `${player.trackTitle}\n${player.trackArtists.join(', ')}\n${player.trackCoverUrl}`;
             if (key !== this._trackKey) {
                 this._trackKey = key;
                 this._swapTrack(player);
+            } else if (!player.trackCoverUrl && this._artIcon.visible) {
+                const fallback = source?.icon ?? 'audio-x-generic-symbolic';
+                this._artIcon.gicon = toGicon(fallback, 'audio-x-generic-symbolic');
             }
         }
         this._refresh();
@@ -565,15 +694,34 @@ class Island extends St.BoxLayout {
     }
 
     // Temporary takeover of the island (volume, brightness, charger, Bluetooth, notifications)
-    toast(icon, text, {level = null, color = null, subtitle = null, notification = null, duration = 2500} = {}) {
-        this._toastIcon.gicon = toGicon(icon);
+    toast(icon, text, {level = null, color = null, subtitle = null, notification = null, actions = null, duration = 2500} = {}) {
+        const gicon = toGicon(icon);
+        this._toastIcon.gicon = gicon;
+        this._toastIcon.visible = !!gicon;
         this._toastIcon.style = color ? `color: ${color};` : null;
-        this._toastLabel.text = text;
-        this._toastLabel.visible = !!text;
+        this._toastLabel.text = text || (subtitle ? '' : 'Notification');
+        this._toastLabel.visible = !!this._toastLabel.text;
         this._toastSubLabel.text = subtitle ?? '';
         this._toastSubLabel.visible = !!subtitle;
         this._toastBar.visible = level !== null;
         this._activeNotification = notification ?? null;
+        this._toastActionsBox.destroy_all_children();
+        const hasActions = Array.isArray(actions) && actions.length > 0;
+        this._toastActionsBox.visible = hasActions;
+        if (hasActions) {
+            for (const act of actions) {
+                const btn = new St.Button({
+                    style_class: 'di-toast-action-btn',
+                    label: act.label,
+                    can_focus: false,
+                });
+                btn.connect('clicked', () => {
+                    act.onClick?.();
+                    this.dismissToast();
+                });
+                this._toastActionsBox.add_child(btn);
+            }
+        }
         if (level !== null) {
             this._toastFill.ease({
                 width: Math.round(BAR_W * Math.max(0, Math.min(level, 1))),
@@ -621,6 +769,8 @@ class Island extends St.BoxLayout {
         if (!wasActive) {
             this._toastBox.opacity = 0;
             this._toastBox.ease({opacity: 255, duration: 220, delay: 60, mode: Clutter.AnimationMode.EASE_OUT_CUBIC});
+        } else {
+            this._toastBox.opacity = 255;
         }
     }
 
@@ -631,12 +781,13 @@ class Island extends St.BoxLayout {
         }
         if (!this._toastActive)
             return;
+        this._toastActive = false;
+        this._toastBox.remove_all_transitions();
         this._toastBox.ease({
             opacity: 0,
             duration: 160,
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
             onComplete: () => {
-                this._toastActive = false;
                 this._activeNotification = null;
                 if (this._tucked) {
                     const monitor = Main.layoutManager.primaryMonitor;
@@ -667,6 +818,7 @@ class Island extends St.BoxLayout {
     setIndicator(key, opts) {
         let chip = this._indicators.get(key);
         if (!opts) {
+            this._indicatorData.delete(key);
             if (chip) {
                 chip.destroy();
                 this._indicators.delete(key);
@@ -674,6 +826,7 @@ class Island extends St.BoxLayout {
             }
             return;
         }
+        this._indicatorData.set(key, opts);
         const added = !chip;
         if (added) {
             chip = new St.Button({style_class: 'di-chip', can_focus: false, reactive: !!opts.onClick});
@@ -681,7 +834,7 @@ class Island extends St.BoxLayout {
             chip.child.add_child(new St.Icon({style_class: 'di-chip-icon'}));
             chip.child.add_child(new St.Label({style_class: 'di-chip-label', y_align: Clutter.ActorAlign.CENTER}));
             if (opts.onClick)
-                chip.connect('clicked', opts.onClick);
+                chip.connect('clicked', () => this._indicatorData.get(key)?.onClick?.());
             this._indicatorBox.add_child(chip);
             this._indicators.set(key, chip);
         }
@@ -690,8 +843,64 @@ class Island extends St.BoxLayout {
         icon.style = opts.color ? `color: ${opts.color};` : null;
         label.text = opts.text ?? '';
         label.visible = !!opts.text;
-        if (added)
+        if (added || this._secondaryPill?.visible)
             this._refresh();
+        if (added || label.text !== '' || !this._settings.get_boolean('always-on-live-activities'))
+            this._peekIndicators();
+    }
+
+    _clearIndicatorHideTimer() {
+        if (this._indicatorAutoHideId) {
+            GLib.source_remove(this._indicatorAutoHideId);
+            this._indicatorAutoHideId = 0;
+        }
+    }
+
+    _peekIndicators() {
+        const wasPeeking = this._indicatorsPeeking;
+        this._clearIndicatorHideTimer();
+        this._indicatorsPeeking = true;
+        if (!wasPeeking)
+            this._refresh();
+        if (this._settings.get_boolean('always-on-live-activities'))
+            return;
+        this._indicatorAutoHideId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 3500, () => {
+            this._indicatorAutoHideId = 0;
+            if (this.hover || this._drawerOpen)
+                return GLib.SOURCE_REMOVE;
+            this._indicatorsPeeking = false;
+            this._refresh();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    toggleDrawer(title, items) {
+        if (this._drawerOpen) {
+            this.hideDrawer();
+            return;
+        }
+        this._drawerBox.destroy_all_children();
+        const header = new St.Label({style_class: 'di-drawer-title', text: title});
+        this._drawerBox.add_child(header);
+        for (const item of items) {
+            const btn = new St.Button({style_class: 'di-drawer-item', can_focus: false, x_expand: true});
+            const lbl = new St.Label({text: item.label, y_align: Clutter.ActorAlign.CENTER});
+            lbl.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            btn.set_child(lbl);
+            btn.connect('clicked', () => item.onClick?.());
+            this._drawerBox.add_child(btn);
+        }
+        this._drawerOpen = true;
+        this._refresh();
+    }
+
+    hideDrawer() {
+        if (!this._drawerOpen)
+            return;
+        this._drawerOpen = false;
+        this._drawerBox.destroy_all_children();
+        this._peekIndicators();
+        this._refresh();
     }
 
     _checkFullscreen() {
@@ -792,13 +1001,30 @@ class Island extends St.BoxLayout {
         const hasIndicators = this._indicators.size > 0;
         const hideForFullscreen = this._inFullscreen && this._settings.get_boolean('hide-in-fullscreen');
         const showMusic = this._hasMusic && !this._toastActive;
-        const showIndicators = !this._toastActive && hasIndicators;
+        const alwaysOn = this._settings.get_boolean('always-on-live-activities');
+        const showIndicators = !this._toastActive && hasIndicators
+            && (alwaysOn || this._indicatorsPeeking || this._hasMusic || this._drawerOpen);
+        const splitPill = showMusic && showIndicators && !this._expanded && !this._slot
+            && !this._tucked && !hideForFullscreen && this._settings.get_boolean('enable-split-pill');
         const hasContent = (showMusic || showIndicators) && !hideForFullscreen;
 
         if (this._tucked && !this._toastActive) {
+            this._secondaryPill?.hide();
             this._morphTucked();
             this._setShown(hasContent);
             return;
+        }
+
+        if (splitPill) {
+            const firstOpts = this._indicatorData.values().next().value;
+            this._secondaryPillIcon.gicon = toGicon(firstOpts.icon);
+            this._secondaryPillIcon.style = firstOpts.color ? `color: ${firstOpts.color};` : null;
+            this._secondaryPillLabel.text = firstOpts.text ?? '';
+            this._secondaryPillLabel.visible = !!firstOpts.text;
+            this._secondaryPillAction = firstOpts.onClick ?? null;
+            this._secondaryPill.show();
+        } else {
+            this._secondaryPill?.hide();
         }
 
         this._morph(() => {
@@ -816,10 +1042,13 @@ class Island extends St.BoxLayout {
             this._source.visible = expanded && !!this._sourceLabel.text;
             this._controls.visible = expanded;
             this._eq.visible = music && !expanded;
-            this._indicatorBox.visible = showIndicators;
+            this._indicatorBox.visible = showIndicators && !splitPill;
             this._toastBox.visible = this._toastActive;
+            this._seekBox.visible = expanded && this._settings.get_boolean('show-seek-bar') && this._trackLengthUs > 0;
+            this._drawerBox.visible = this._drawerOpen && !this._toastActive;
             this._handle.visible = expanded && !this._slot;
         });
+        this._syncSeekTimer();
         this._setShown(hasContent || this._toastActive);
         this._fitSlot();
     }
@@ -877,6 +1106,9 @@ class Island extends St.BoxLayout {
         if (this._toastActive && this._toastId && hover) {
             GLib.source_remove(this._toastId);
             this._toastId = 0;
+        } else if (!hover && !this._drawerOpen && this._indicators.size > 0
+            && !this._settings.get_boolean('always-on-live-activities')) {
+            this._peekIndicators();
         } else if (this._toastActive && !this._toastId && !hover) {
             this._toastId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
                 this.dismissToast();
@@ -932,6 +1164,86 @@ class Island extends St.BoxLayout {
                 mode: Clutter.AnimationMode.EASE_OUT_QUAD,
             });
         }
+    }
+
+    _onScroll(event) {
+        const action = this._settings.get_string('scroll-action');
+        if (action === 'none' || this._tucked)
+            return Clutter.EVENT_PROPAGATE;
+        const dir = event.get_scroll_direction();
+        if (dir !== Clutter.ScrollDirection.UP && dir !== Clutter.ScrollDirection.DOWN)
+            return Clutter.EVENT_PROPAGATE;
+        const delta = dir === Clutter.ScrollDirection.UP ? 1 : -1;
+
+        if (action === 'volume') {
+            const mixer = Volume.getMixerControl();
+            const sink = mixer?.get_default_sink();
+            if (!sink)
+                return Clutter.EVENT_PROPAGATE;
+            const maxVol = mixer.get_vol_max_norm();
+            const step = Math.round(maxVol * 0.05);
+            const nextVol = Math.max(0, Math.min(maxVol, sink.volume + delta * step));
+            sink.volume = nextVol;
+            sink.push_volume();
+            if (sink.is_muted && delta > 0)
+                sink.change_is_muted(false);
+            const level = maxVol > 0 ? nextVol / maxVol : 0;
+            const iconName = level <= 0 ? 'audio-volume-muted-symbolic'
+                : level < 0.33 ? 'audio-volume-low-symbolic'
+                : level < 0.66 ? 'audio-volume-medium-symbolic'
+                : 'audio-volume-high-symbolic';
+            this.toast(iconName, null, {level, duration: 1500});
+            return Clutter.EVENT_STOP;
+        }
+
+        if (action === 'track' && this._player) {
+            const now = GLib.get_monotonic_time() / 1000;
+            if (now - this._lastScrollTrackMs < 250)
+                return Clutter.EVENT_STOP;
+            this._lastScrollTrackMs = now;
+            if (delta > 0)
+                this._player.previous();
+            else
+                this._player.next();
+            return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    _syncSeekTimer() {
+        const active = this._expanded && this._hasMusic && !this._toastActive
+            && this._settings.get_boolean('show-seek-bar') && this._trackLengthUs > 0;
+        if (!active) {
+            if (this._seekId) {
+                GLib.source_remove(this._seekId);
+                this._seekId = 0;
+            }
+            return;
+        }
+        this._updateSeekBar();
+        if (!this._seekId && this._player?.status === 'Playing') {
+            this._seekId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
+                this._updateSeekBar();
+                return GLib.SOURCE_CONTINUE;
+            });
+        } else if (this._seekId && this._player?.status !== 'Playing') {
+            GLib.source_remove(this._seekId);
+            this._seekId = 0;
+        }
+    }
+
+    _updateSeekBar() {
+        if (!this._player || this._trackLengthUs <= 0)
+            return;
+        getPlayerPosition(this._player, posUs => {
+            if (!this._seekTrack || this._trackLengthUs <= 0)
+                return;
+            const ratio = Math.max(0, Math.min(1, posUs / this._trackLengthUs));
+            this._seekElapsed.text = formatTime(posUs);
+            const trackW = this._seekTrack.width;
+            if (trackW > 0)
+                this._seekFill.width = Math.round(trackW * ratio);
+        });
     }
 
     // Applies a layout change, then springs size, corners, padding and cover to the new state.
@@ -1001,6 +1313,9 @@ class Island extends St.BoxLayout {
             (minHeight > 0 ? ` min-height: ${minHeight}px;` : '');
         const artSize = Math.round(geometry.artSize);
         this._art.set_size(artSize, artSize);
+        const iconSize = Math.max(12, Math.round(artSize * 0.62));
+        if (this._artIcon.icon_size !== iconSize)
+            this._artIcon.icon_size = iconSize;
         const borderFn = ART_BORDER[this._cachedArtBorder] ?? ART_BORDER.none;
         const border = borderFn(this._settings);
         this._art.style = `${this._artBackground} border-radius: ${px(geometry.artRadius)}; ${border}`;
@@ -1055,8 +1370,8 @@ class Island extends St.BoxLayout {
     }
 
     _setArt(url) {
-        if (!url.startsWith('http')) {
-            this._setArtBackground(url.startsWith('file://') ? url : null);
+        if (!url || typeof url !== 'string' || !url.startsWith('http')) {
+            this._setArtBackground(url?.startsWith?.('file://') ? url : null);
             return;
         }
         // St can't load remote images, so https covers (Spotify) are downloaded to a cache first
@@ -1067,6 +1382,7 @@ class Island extends St.BoxLayout {
             this._setArtBackground(dest.get_uri());
             return;
         }
+        this._setArtBackground(null);
         Gio.File.new_for_uri(url).copy_async(dest, Gio.FileCopyFlags.OVERWRITE, GLib.PRIORITY_DEFAULT,
             this._artCancellable, null, (file, res) => {
                 try {
@@ -1082,6 +1398,13 @@ class Island extends St.BoxLayout {
 
     _setArtBackground(uri) {
         this._artBackground = uri ? `background-image: url("${uri}");` : '';
+        if (uri) {
+            this._artIcon.visible = false;
+        } else {
+            const fallback = this._playerSource?.icon ?? 'audio-x-generic-symbolic';
+            this._artIcon.gicon = toGicon(fallback, 'audio-x-generic-symbolic');
+            this._artIcon.visible = true;
+        }
         this._applyGeometry(this._geometry);
     }
 
@@ -1230,5 +1553,12 @@ class Island extends St.BoxLayout {
             ? monitor.y + topOffset + margin
             : monitor.y + monitor.height - height - margin;
         this.set_position(x, y);
+        if (this._secondaryPill?.visible) {
+            const pillW = this._secondaryPill.width || this._secondaryPill.get_preferred_width(-1)[1];
+            const pillH = this._secondaryPill.height || this._secondaryPill.get_preferred_height(pillW)[1];
+            const pillX = horizontal === 'right' ? x - pillW - 8 : x + width + 8;
+            const pillY = y + Math.round((height - pillH) / 2);
+            this._secondaryPill.set_position(pillX, pillY);
+        }
     }
 });

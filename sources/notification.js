@@ -7,6 +7,8 @@ export class NotificationSource {
         this._island = island;
         this._settings = settings;
         this._sources = new Set();
+        this._observedNotifications = new Set();
+        this._recentNotifications = new WeakMap();
         this._originalBannerBlocked = Main.messageTray?.bannerBlocked ?? false;
 
         this._settings.connectObject(
@@ -40,7 +42,26 @@ export class NotificationSource {
 
         source.connectObject(
             'notification-request-banner', (_src, notification) => this._onNotification(source, notification),
+            'notification-added', (_src, notification) => this._onNotification(source, notification),
             'destroy', () => this._removeSource(source),
+            this
+        );
+
+        if (Array.isArray(source.notifications)) {
+            for (const notif of source.notifications)
+                this._observeNotification(source, notif);
+        }
+    }
+
+    _observeNotification(source, notification) {
+        if (!notification || this._observedNotifications.has(notification))
+            return;
+        this._observedNotifications.add(notification);
+
+        notification.connectObject(
+            'notify::title', () => this._onNotification(source, notification),
+            'notify::body', () => this._onNotification(source, notification),
+            'destroy', () => this._observedNotifications.delete(notification),
             this
         );
     }
@@ -53,18 +74,77 @@ export class NotificationSource {
     }
 
     _onNotification(source, notification) {
-        if (!this._settings.get_boolean('show-notifications'))
+        if (!this._settings?.get_boolean('show-notifications'))
             return;
-        if (!notification || notification.acknowledged)
+        if (!notification)
             return;
 
-        const icon = notification.gicon ?? source.icon ?? (source.get_icon ? source.get_icon() : null) ?? 'dialog-information-symbolic';
-        const title = notification.title || source.title || 'Notification';
-        const body = notification.bannerBodyText || notification.body || '';
+        this._observeNotification(source, notification);
+
+        const cleanText = text => text
+            ? String(text)
+                .replace(/<[^>]+>/g, '')
+                .replace(/&amp;/g, '&')
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .replace(/&quot;/g, '"')
+                .replace(/&#39;/g, "'")
+                .trim()
+            : '';
+
+        let title = cleanText(notification.title ?? '');
+        let body = cleanText(notification.bannerBodyText ?? notification.body ?? '');
+
+        if (!title)
+            title = cleanText(source.title ?? (source.app ? source.app.get_name() : '') ?? '');
+
+        if (!title && body) {
+            title = body;
+            body = '';
+        } else if (!title) {
+            title = 'Notification';
+        }
+
+        // Dedup: avoid re-toasting the identical notification content within 1.5s
+        const contentKey = `${title}\0${body}`;
+        const now = Date.now();
+        const lastToast = this._recentNotifications.get(notification);
+        if (lastToast && lastToast.key === contentKey && (now - lastToast.time) < 1500)
+            return;
+        this._recentNotifications.set(notification, {key: contentKey, time: now});
+
+        const blocked = (this._settings.get_strv('notification-blocked-apps') ?? [])
+            .map(s => s.trim().toLowerCase())
+            .filter(Boolean);
+        if (blocked.length > 0) {
+            const candidates = [
+                source.app?.get_id?.(),
+                source.app?.get_name?.(),
+                source.title,
+                title,
+            ].filter(Boolean).map(s => String(s).toLowerCase());
+            if (candidates.some(c => blocked.some(b => c === b || c.includes(b))))
+                return;
+        }
+
+        const icon = notification.gicon ??
+                     source.icon ??
+                     (source.get_icon ? source.get_icon() : null) ??
+                     (source.app ? source.app.get_icon() : null) ??
+                     'dialog-information-symbolic';
+
+        const actions = (notification.actions ?? [])
+            .filter(a => a?.label)
+            .slice(0, 3)
+            .map(a => ({
+                label: a.label,
+                onClick: () => (a.activate ? a.activate() : a.callback?.()),
+            }));
 
         this._island.toast(icon, title, {
             subtitle: body,
             notification,
+            actions,
             duration: 4500,
         });
     }
@@ -87,6 +167,10 @@ export class NotificationSource {
             Main.messageTray.bannerBlocked = this._originalBannerBlocked;
             Main.messageTray.disconnectObject(this);
         }
+
+        for (const notif of this._observedNotifications)
+            notif.disconnectObject(this);
+        this._observedNotifications.clear();
 
         for (const source of this._sources)
             source.disconnectObject(this);

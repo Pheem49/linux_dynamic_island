@@ -115,5 +115,62 @@
       <default>true</default>
       <summary>Hide the island when a fullscreen app or video is active</summary>
     </key>
+    <key name="scroll-action" type="s">
+      <choices>
+        <choice value="volume"/><choice value="track"/><choice value="none"/>
+      </choices>
+      <default>'volume'</default>
+      <summary>Action when scrolling the mouse wheel over the island</summary>
+    </key>
+    <key name="show-seek-bar" type="b">
+      <default>true</default>
+      <summary>Show interactive media seek bar when expanded</summary>
+    </key>
+    <key name="show-timer" type="b">
+      <default>true</default>
+      <summary>Enable built-in Pomodoro and countdown timer</summary>
+    </key>
+    <key name="pomodoro-minutes" type="i">
+      <range min="1" max="120"/>
+      <default>25</default>
+      <summary>Default Pomodoro focus duration in minutes</summary>
+    </key>
+    <key name="show-privacy" type="b">
+      <default>true</default>
+      <summary>Show microphone and camera privacy indicator with quick mute</summary>
+    </key>
+    <key name="show-task-monitor" type="b">
+      <default>true</default>
+      <summary>Show background task progress via D-Bus</summary>
+    </key>
+    <key name="show-clipboard" type="b">
+      <default>true</default>
+      <summary>Enable clipboard history quick shelf</summary>
+    </key>
+    <key name="clipboard-max-items" type="i">
+      <range min="3" max="15"/>
+      <default>6</default>
+      <summary>Maximum number of recent clipboard entries to keep</summary>
+    </key>
+    <key name="show-network-status" type="b">
+      <default>true</default>
+      <summary>Show Wi-Fi and VPN status changes</summary>
+    </key>
+    <key name="show-dnd" type="b">
+      <default>true</default>
+      <summary>Show Do Not Disturb indicator with quick toggle</summary>
+    </key>
+    <key name="enable-split-pill" type="b">
+      <default>true</default>
+      <summary>Show a detached secondary pill when multiple live activities are active</summary>
+    </key>
+    <key name="always-on-live-activities" type="b">
+      <default>false</default>
+      <summary>Keep Live Activity indicators visible continuously instead of auto-hiding after a few seconds</summary>
+    </key>
+    <key name="notification-blocked-apps" type="as">
+      <default>[]</default>
+      <summary>App names or IDs blocked from showing notification toasts</summary>
+    </key>
   </schema>
 </schemalist>

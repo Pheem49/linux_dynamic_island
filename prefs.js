@@ -23,8 +23,13 @@ const ART_BORDERS = [['none', 'None'], ['subtle', 'Subtle'], ['white', 'White'],
 
 const EXPAND_ON = [['hover', 'Hover'], ['click', 'Click'], ['both', 'Hover or click']];
 
+const SCROLL_ACTIONS = [['volume', 'Adjust volume'], ['track', 'Next / Previous track'], ['none', 'Do nothing']];
+
 const FEATURES = [
+    ['always-on-live-activities', 'Always on Live Activities (keep indicators visible)'],
     ['hide-in-fullscreen', 'Hide in fullscreen (videos, games)'],
+    ['enable-split-pill', 'Split secondary pill for simultaneous activities'],
+    ['show-seek-bar', 'Interactive media seek bar (expanded)'],
     ['show-notifications', 'App and system notifications'],
     ['hide-native-banners', 'Hide default GNOME notification banners'],
     ['show-volume', 'Volume and brightness'],
@@ -32,6 +37,12 @@ const FEATURES = [
     ['show-recording', 'Screen recording'],
     ['show-bluetooth', 'Bluetooth devices'],
     ['show-progress', 'Download and copy progress'],
+    ['show-timer', 'Pomodoro and countdown timer'],
+    ['show-privacy', 'Microphone and camera privacy indicator (click to mute)'],
+    ['show-task-monitor', 'Background task monitor (D-Bus)'],
+    ['show-clipboard', 'Clipboard history quick shelf'],
+    ['show-network-status', 'Network and VPN status changes'],
+    ['show-dnd', 'Do Not Disturb indicator (click to toggle)'],
 ];
 
 export default class DynamicIslandPrefs extends ExtensionPreferences {
@@ -101,6 +112,7 @@ export default class DynamicIslandPrefs extends ExtensionPreferences {
         group.add(height);
         group.add(textWidth);
         group.add(expandOn);
+        group.add(this._choiceRow(settings, 'scroll-action', 'Scroll wheel on island', SCROLL_ACTIONS));
         page.add(group);
 
         const cover = new Adw.PreferencesGroup({title: 'Cover art'});
@@ -198,6 +210,33 @@ export default class DynamicIslandPrefs extends ExtensionPreferences {
             }
         }
         page.add(features);
+
+        const extras = new Adw.PreferencesGroup({title: 'Timer, Clipboard and Notification Rules'});
+        const pomodoroMins = new Adw.SpinRow({
+            title: 'Pomodoro duration (minutes)',
+            adjustment: new Gtk.Adjustment({lower: 1, upper: 120, step_increment: 1, page_increment: 5}),
+        });
+        settings.bind('pomodoro-minutes', pomodoroMins, 'value', Gio.SettingsBindFlags.DEFAULT);
+        extras.add(pomodoroMins);
+
+        const clipboardMax = new Adw.SpinRow({
+            title: 'Clipboard history limit',
+            adjustment: new Gtk.Adjustment({lower: 3, upper: 15, step_increment: 1, page_increment: 3}),
+        });
+        settings.bind('clipboard-max-items', clipboardMax, 'value', Gio.SettingsBindFlags.DEFAULT);
+        extras.add(clipboardMax);
+
+        const blockedEntry = new Adw.EntryRow({
+            title: 'Blocked notification apps (comma-separated)',
+            text: settings.get_strv('notification-blocked-apps').join(', '),
+        });
+        blockedEntry.connect('changed', () => {
+            const list = blockedEntry.text.split(',').map(s => s.trim()).filter(Boolean);
+            settings.set_strv('notification-blocked-apps', list);
+        });
+        extras.add(blockedEntry);
+        page.add(extras);
+
         window.add(page);
     }
 

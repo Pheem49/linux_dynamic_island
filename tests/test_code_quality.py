@@ -56,7 +56,11 @@ class TestDynamicIslandCodeQuality(unittest.TestCase):
             'position', 'margin', 'width', 'height', 'text-width',
             'expand-on', 'hide-in-fullscreen', 'show-notifications',
             'show-volume', 'show-battery', 'show-recording',
-            'show-bluetooth', 'show-progress'
+            'show-bluetooth', 'show-progress',
+            'scroll-action', 'show-seek-bar', 'show-timer', 'pomodoro-minutes',
+            'show-privacy', 'show-task-monitor', 'show-clipboard',
+            'clipboard-max-items', 'show-network-status', 'show-dnd',
+            'enable-split-pill', 'always-on-live-activities', 'notification-blocked-apps',
         }
         for key in expected_keys:
             self.assertIn(key, defined_keys, f"Expected key '{key}' missing from schema")
@@ -74,6 +78,11 @@ class TestDynamicIslandCodeQuality(unittest.TestCase):
             'sources/osd.js',
             'sources/progress.js',
             'sources/recording.js',
+            'sources/timer.js',
+            'sources/privacy.js',
+            'sources/task_monitor.js',
+            'sources/clipboard.js',
+            'sources/system_status.js',
         ]
         for rel_path in js_files:
             full_path = os.path.join(self.root, rel_path)

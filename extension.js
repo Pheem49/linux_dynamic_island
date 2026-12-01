@@ -8,8 +8,26 @@ import {OsdSource} from './sources/osd.js';
 import {ProgressSource} from './sources/progress.js';
 import {RecordingSource} from './sources/recording.js';
 import {NotificationSource} from './sources/notification.js';
+import {TimerSource} from './sources/timer.js';
+import {PrivacySource} from './sources/privacy.js';
+import {TaskMonitorSource} from './sources/task_monitor.js';
+import {ClipboardSource} from './sources/clipboard.js';
+import {SystemStatusSource} from './sources/system_status.js';
 
-const SOURCES = [MediaSource, OsdSource, BatterySource, RecordingSource, BluetoothSource, ProgressSource, NotificationSource];
+const SOURCES = [
+    MediaSource,
+    OsdSource,
+    BatterySource,
+    RecordingSource,
+    BluetoothSource,
+    ProgressSource,
+    NotificationSource,
+    TimerSource,
+    PrivacySource,
+    TaskMonitorSource,
+    ClipboardSource,
+    SystemStatusSource,
+];
 
 export default class DynamicIslandExtension extends Extension {
     enable() {
