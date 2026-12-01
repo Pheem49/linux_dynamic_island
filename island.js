@@ -1142,14 +1142,17 @@ class Island extends St.BoxLayout {
         if (this._toastActive && this._toastId && hover) {
             GLib.source_remove(this._toastId);
             this._toastId = 0;
-        } else if (!hover && !this._drawerOpen && this._indicators.size > 0
-            && !this._settings.get_boolean('always-on-live-activities')) {
-            this._peekIndicators();
         } else if (this._toastActive && !this._toastId && !hover) {
             this._toastId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
+                this._toastId = 0;
                 this.dismissToast();
                 return GLib.SOURCE_REMOVE;
             });
+        }
+
+        if (!hover && !this._drawerOpen && this._indicators.size > 0
+            && !this._settings.get_boolean('always-on-live-activities')) {
+            this._peekIndicators();
         }
 
         // In click mode or when tucked, hover never opens or closes details
